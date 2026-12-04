@@ -92,6 +92,34 @@ CREATE TABLE IF NOT EXISTS public.body_measurements (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 6. Attività Intervals.icu già notificate (evita debriefing duplicati)
+CREATE TABLE IF NOT EXISTS public.processed_activities (
+    id TEXT PRIMARY KEY,
+    processed_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 7. Consigli proattivi inviati (uno per slot giornaliero)
+CREATE TABLE IF NOT EXISTS public.proactive_nudges (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    nudge_date DATE NOT NULL,
+    slot_name TEXT NOT NULL,
+    content TEXT,
+    sent_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (nudge_date, slot_name)
+);
+
+-- Sicurezza: RLS attiva senza policy = nessun accesso con anon key.
+-- La Edge Function usa la Service Role Key, che bypassa RLS.
+ALTER TABLE public.bia_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_meals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.morning_briefings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.strength_workouts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.coach_memory ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chat_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.body_measurements ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.processed_activities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.proactive_nudges ENABLE ROW LEVEL SECURITY;
+
 -- Indici per performance ottimali
 CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id ON public.chat_messages (chat_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_daily_meals_date ON public.daily_meals (meal_date);
