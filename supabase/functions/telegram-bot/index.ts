@@ -736,7 +736,7 @@ async function checkAndSendProactiveNudge(chatId: number) {
       if (data && data.length > 0) return; // Già inviato per oggi
     }
 
-    const nudgePrompt = `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (34 anni, lavora al PC tutto il giorno sedentario, si allena la sera, tiene alla sua salute fisica e mentale a 360 gradi).
+    const nudgePrompt = `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno sedentario, si allena la sera, tiene alla sua salute fisica e mentale a 360 gradi).
 MOMENTO DELLA GIORNATA: ${slotTheme}
 
 OBIETTIVO DEL CONSIGLIO:
@@ -890,7 +890,7 @@ LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
       const mime = msg.voice ? "audio/ogg" : (audioObj.mime_type || "audio/mp3");
 
       const parts = [
-        { text: `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\nMichele ti ha inviato una nota vocale. Ascolta e rispondi rimanendo perfettamente coerente con tutta la conversazione recente e passata, con tono sobrio e senza tabelle o asterischi.` },
+        { text: `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\n${ATHLETE_FIRST} ti ha inviato una nota vocale. Ascolta e rispondi rimanendo perfettamente coerente con tutta la conversazione recente e passata, con tono sobrio e senza tabelle o asterischi.` },
         { inlineData: { mimeType: mime, data: base64Audio } }
       ];
 
@@ -921,7 +921,7 @@ LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
       const chatHistory = await getRecentChatHistory(chatId, 30, 60);
       const todayMacros = await getTodayMacroSummary();
 
-      const promptText = `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\n${todayMacros}\n\nFOTO INVIATA DA MICHELE. Didascalia: "${caption}".
+      const promptText = `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\n${todayMacros}\n\nFOTO INVIATA DA ${ATHLETE_NAME}. Didascalia: "${caption}".
 
 COMPITO (Identifica subito la tipologia dell'immagine):
 
@@ -1238,7 +1238,7 @@ ${strengthHistory}
 CRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE ESATTE DEI MESSAGGI):
 ${chatHistory}
 
-ULTIMO MESSAGGIO DI MICHELE A CUI DEVI RISPONDERE:
+ULTIMO MESSAGGIO DI ${ATHLETE_NAME} A CUI DEVI RISPONDERE:
 "${userText}"
 
 ISTRUZIONI PER LA RISPOSTA:
