@@ -31,7 +31,7 @@ Assistente intelligente H24 per atleti Hyrox e sportivi, sviluppato su architett
 1. Accedi alla dashboard del tuo progetto Supabase.
 2. Apri la sezione **SQL Editor**.
 3. Copia e incolla l'intero contenuto del file `schema.sql` presente in questa cartella e premi **Run**.
-4. Le 5 tabelle necessarie (`bia_records`, `daily_meals`, `coach_memory`, `chat_messages`, `body_measurements`) verranno create all'istante.
+4. Le 9 tabelle necessarie (`bia_records`, `daily_meals`, `coach_memory`, `chat_messages`, `body_measurements`, `strength_workouts`, `morning_briefings`, `processed_activities`, `proactive_nudges`) verranno create con RLS attiva.
 
 ---
 
@@ -44,12 +44,18 @@ Nella dashboard di Supabase, vai in **Project Settings** ➔ **Edge Functions** 
 | `GEMINI_API_KEY` | Chiave API di Google AI Studio | Sì |
 | `SUPABASE_URL` | URL del tuo progetto (`https://xyz.supabase.co`) | Sì |
 | `SUPABASE_SERVICE_ROLE_KEY` | Chiave segreta Service Role di Supabase | Sì |
+| `ALLOWED_CHAT_ID` | Il tuo chat id Telegram: il bot ignora ogni altra chat | Sì |
+| `TELEGRAM_WEBHOOK_SECRET` | Secret del webhook (verificato a ogni richiesta) | Consigliata |
+| `CRON_SECRET` | Secret per le chiamate cron (`x-cron-secret`) | Sì, se usi il cron |
 | `INTERVALS_ATHLETE_ID` | Tuo Athlete ID su Intervals.icu (es. `i12345`) | Opzionale |
 | `INTERVALS_API_KEY` | Tua API Key di Intervals.icu | Opzionale |
 | `ATHLETE_NAME` | Nome dell'atleta | Opzionale |
 | `ATHLETE_AGE` | Età dell'atleta | Opzionale |
 | `ATHLETE_HEIGHT` | Altezza in cm | Opzionale |
 | `ATHLETE_TARGET` | Obiettivo sportivo (es. *Hyrox Open SUB-1h 20m*) | Opzionale |
+| `ATHLETE_PROFILE` | Anamnesi/infortuni in testo libero (resta nei Secrets) | Opzionale |
+| `ATHLETE_WEIGHT`, `ATHLETE_THRESHOLD_HR`, `ATHLETE_RHR_BASELINE`, `ATHLETE_PROTEIN_TARGET` | Dati per personalizzare coach e soglie | Opzionali |
+| `TIMEZONE` | Fuso orario (default `Europe/Rome`) | Opzionale |
 
 ---
 
@@ -66,8 +72,10 @@ npx supabase functions deploy telegram-bot --project-ref TUO_PROJECT_REF --no-ve
 Collega il bot Telegram alla funzione Supabase appena deployata aprendo questo URL nel browser (sostituendo il tuo token e l'URL del tuo progetto Supabase):
 
 ```text
-https://api.telegram.org/bot<TUO_TELEGRAM_TOKEN>/setWebhook?url=https://<TUO_PROJECT_REF>.supabase.co/functions/v1/telegram-bot
+https://api.telegram.org/bot<TUO_TELEGRAM_TOKEN>/setWebhook?url=https://<TUO_PROJECT_REF>.supabase.co/functions/v1/telegram-bot&secret_token=<TELEGRAM_WEBHOOK_SECRET>
 ```
+
+Per il cron (ogni 15 minuti) invia un POST con body `{"source":"cron_check"}` e header `x-cron-secret: <CRON_SECRET>`.
 
 Se ricevi `{"ok":true,"result":true,"description":"Webhook was set"}`, il bot è attivo, pronto e risponderà H24 in cloud!
 

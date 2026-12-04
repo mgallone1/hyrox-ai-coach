@@ -33,6 +33,31 @@ const ATHLETE_NAME = Deno.env.get("ATHLETE_NAME") || "Atleta";
 const ATHLETE_AGE = Deno.env.get("ATHLETE_AGE") || "30";
 const ATHLETE_HEIGHT = Deno.env.get("ATHLETE_HEIGHT") || "180";
 const ATHLETE_TARGET = Deno.env.get("ATHLETE_TARGET") || "Hyrox Preparation";
+const ATHLETE_FIRST = ATHLETE_NAME.split(" ")[0];
+// Profilo clinico/sportivo libero (infortuni, anamnesi, target di passo...). Resta nei Secrets, mai nel codice.
+const ATHLETE_PROFILE = Deno.env.get("ATHLETE_PROFILE") || "Nessun profilo clinico configurato.";
+const ATHLETE_WEIGHT = Deno.env.get("ATHLETE_WEIGHT") || "";
+const ATHLETE_THRESHOLD_HR = Deno.env.get("ATHLETE_THRESHOLD_HR") || "";
+const RHR_BASELINE = Number(Deno.env.get("ATHLETE_RHR_BASELINE") || "50");
+const PROTEIN_TARGET = Deno.env.get("ATHLETE_PROTEIN_TARGET") || "";
+const TIMEZONE = Deno.env.get("TIMEZONE") || "Europe/Rome";
+
+// Sicurezza: il bot risponde solo a questa chat e (se configurato) solo a richieste con il secret del webhook
+const ALLOWED_CHAT_ID = Number(requireEnv("ALLOWED_CHAT_ID"));
+const WEBHOOK_SECRET = Deno.env.get("TELEGRAM_WEBHOOK_SECRET") || "";
+const CRON_SECRET = Deno.env.get("CRON_SECRET") || "";
+
+// Data/ora nel fuso orario configurato (gestisce correttamente l'ora legale)
+function zonedParts(d: Date = new Date()) {
+  const p = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).formatToParts(d);
+  const g = (t: string) => p.find((x) => x.type === t)!.value;
+  return { date: `${g("year")}-${g("month")}-${g("day")}`, hour: Number(g("hour")), minute: Number(g("minute")) };
+}
+function todayStr(): string { return zonedParts().date; }
+function daysAgoStr(n: number): string { return zonedParts(new Date(Date.now() - n * 86400000)).date; }
 
 const GEMINI_MODELS = [
   "gemini-3-flash-preview",
@@ -49,7 +74,7 @@ async function sendTelegram(chatId: number, text: string) {
   const url = `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`;
   await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: chatId, text: text })
   });
 }
@@ -58,7 +83,7 @@ async function sendTelegramPhoto(chatId: number, photoUrl: string, caption: stri
   const url = `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendPhoto`;
   await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: chatId, photo: photoUrl, caption: caption })
   });
 }
@@ -153,7 +178,7 @@ async function generateBiaChartUrl(): Promise<string> {
           options: {
             title: {
               display: true,
-              text: 'Evoluzione Composizione Corporea Akern BIA (Michele Gallone)'
+              text: `Evoluzione Composizione Corporea Akern BIA (${ATHLETE_NAME})`
             },
             scales: {
               yAxes: [
@@ -171,6 +196,28 @@ async function generateBiaChartUrl(): Promise<string> {
     console.error("Chart gen error", e);
   }
   return "";
+}
+
+// Prenota una riga in modo atomico (unique + ignore-duplicates): true solo per il primo chiamante.
+async function claimRow(table: string, row: Record<string, unknown>): Promise<boolean> {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}`, {
+      method: "POST",
+      headers: {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        "Content-Type": "application/json",
+        Prefer: "resolution=ignore-duplicates,return=representation"
+      },
+      body: JSON.stringify(row)
+    });
+    if (!res.ok) { console.error("claimRow", table, res.status, await res.text()); return false; }
+    const data = await res.json();
+    return Array.isArray(data) && data.length > 0;
+  } catch (e) {
+    console.error("claimRow error", e);
+    return false;
+  }
 }
 
 async function getLastMessageTime(chatId: number): Promise<Date | null> {
@@ -210,7 +257,7 @@ async function getRecentChatHistory(chatId: number, daysBack: number = 30, maxMe
         return reversed.map((m: any) => {
           const d = new Date(m.created_at);
           const dateStr = `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')} ${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-          const speaker = m.role === 'user' ? 'Michele' : 'Coach';
+          const speaker = m.role === 'user' ? ATHLETE_FIRST : 'Coach';
           return `[${dateStr}] ${speaker}: ${m.content}`;
         }).join("\n\n");
       }
@@ -298,8 +345,8 @@ async function getRecentStrengthWorkouts(): Promise<string> {
 async function getIntervalsRecent(): Promise<string> {
   try {
     const authHeader = "Basic " + btoa("API_KEY:" + INTERVALS_KEY);
-    const today = new Date().toISOString().split("T")[0];
-    const past = new Date(Date.now() - 7 * 86400000).toISOString().split("T")[0];
+    const today = todayStr();
+    const past = daysAgoStr(7);
     
     // 1. Wellness (Sonno, FC riposo, fitness/fatica)
     let wellnessText = "";
@@ -423,7 +470,7 @@ async function getIntervalsRecent(): Promise<string> {
 
 async function getTodayMacroSummary(): Promise<string> {
   try {
-    const today = new Date().toISOString().split("T")[0];
+    const today = todayStr();
     const res = await fetch(`${SUPABASE_URL}/rest/v1/daily_meals?meal_date=eq.${today}&select=*`, {
       headers: {
         apikey: SUPABASE_SERVICE_ROLE_KEY,
@@ -441,7 +488,7 @@ async function getTodayMacroSummary(): Promise<string> {
           totFat += m.fat_g || 0;
           return `- ${m.meal_name || 'Pasto'}: ${m.calories || 0} kcal (Carbo ${m.carbs_g || 0}g, Pro ${m.protein_g || 0}g, Grassi ${m.fat_g || 0}g)`;
         }).join("\n");
-        return `PASTI REGISTRATI OGGI:\n${listStr}\nTOTALE GIORNALIERO: ${totCal} kcal, Carboidrati: ${totCarbs}g, Proteine: ${totPro}g (target ~180-200g), Grassi: ${totFat}g`;
+        return `PASTI REGISTRATI OGGI:\n${listStr}\nTOTALE GIORNALIERO: ${totCal} kcal, Carboidrati: ${totCarbs}g, Proteine: ${totPro}g${PROTEIN_TARGET ? ` (target ${PROTEIN_TARGET})` : ""}, Grassi: ${totFat}g`;
       }
     }
   } catch (e) {
@@ -486,8 +533,8 @@ async function callGemini(systemPrompt: string, parts: any[]): Promise<string> {
 async function checkAndSendWorkoutSummary(chatId: number) {
   try {
     const authHeader = "Basic " + btoa("API_KEY:" + INTERVALS_KEY);
-    const today = new Date().toISOString().split("T")[0];
-    const past = new Date(Date.now() - 2 * 86400000).toISOString().split("T")[0];
+    const today = todayStr();
+    const past = daysAgoStr(2);
 
     const actRes = await fetch(`https://intervals.icu/api/v1/athlete/${ATHLETE_ID}/activities?oldest=${past}&newest=${today}`, {
       headers: { Authorization: authHeader, "User-Agent": "HyroxCoachBot/1.0" }
@@ -518,7 +565,11 @@ async function checkAndSendWorkoutSummary(chatId: number) {
       data.forEach((p: any) => processedIds.add(p.id));
     }
 
-    const unnotified = recentActs.filter((a: any) => !processedIds.has(a.id));
+    const candidates = recentActs.filter((a: any) => !processedIds.has(String(a.id)));
+    const unnotified: any[] = [];
+    for (const a of candidates) {
+      if (await claimRow("processed_activities", { id: String(a.id) })) unnotified.push(a);
+    }
     if (unnotified.length === 0) return;
 
     // Raggruppiamo tutte le attività svolte nella stessa finestra oraria (entro 2 ore l'una dall'altra)
@@ -541,7 +592,7 @@ async function checkAndSendWorkoutSummary(chatId: number) {
     }
 
     const totMins = Math.floor(totalMovingSecs / 60);
-    const summaryPrompt = `Michele ha appena terminato la sessione di allenamento con il suo smartwatch Huawei Watch GT 6 (sincronizzato su Intervals.icu).
+    const summaryPrompt = `${ATHLETE_FIRST} ha appena terminato la sessione di allenamento con il suo smartwatch Huawei Watch GT 6 (sincronizzato su Intervals.icu).
 ALLENAMENTI SVOLTI NELLA STESSA SESSIONE (${unnotified.length} blocchi combinati):
 ${detailsList.join("\n")}
 TOTALE COMBINATO: Durata ${totMins} minuti, Calorie bruciate ${totalCalories} kcal, FC max raggiunta ${maxHrEver} bpm.
@@ -551,27 +602,14 @@ Compito da Coach e Nutrizionista Sportivo:
 2. Valuta il dispendio energetico e la risposta cardiaca (frequenza media/picco rispetto alla soglia anaerobica).
 3. Dai indicazioni immediate per il POST-WORKOUT di stasera:
    - Idratazione da reintegrare.
-   - Timing e quantità di proteine (target ~40-50g a cena) e carboidrati per ripristinare il glicogeno dei 57 kg di BCM.
+   - Timing e quantità di proteine (target ~40-50g a cena) e carboidrati per ripristinare il glicogeno.
    - Assunzione dei 5g di creatina se non ancora presi.
    - De-compressione lombare e scarico articolare post-allenamento.
 4. Tono sobrio, diretto, incisivo. Zero asterischi (* o **), zero tabelle ASCII. Massimo 8-10 righe.`;
 
-    const summaryText = await callGemini("Sei il Coach Hyrox e Nutrizionista Sportivo personale di Michele Gallone.", [{ text: summaryPrompt }]);
+    const summaryText = await callGemini(`Sei il Coach Hyrox e Nutrizionista Sportivo personale di ${ATHLETE_NAME}.`, [{ text: summaryPrompt }]);
 
     await sendTelegram(chatId, `Debriefing Post-Allenamento:\n\n${summaryText}`);
-
-    // Segniamo tutte le attività come processate nel database
-    for (const act of unnotified) {
-      await fetch(`${SUPABASE_URL}/rest/v1/processed_activities`, {
-        method: "POST",
-        headers: {
-          apikey: SUPABASE_SERVICE_ROLE_KEY,
-          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ id: act.id })
-      });
-    }
 
     await recordChatMessage(chatId, "assistant", `[Debriefing Post-Allenamento Combinato]: ${summaryText}`);
   } catch (e) {
@@ -581,7 +619,7 @@ Compito da Coach e Nutrizionista Sportivo:
 
 async function checkAndSendMorningBriefing(chatId: number) {
   try {
-    const today = new Date().toISOString().split("T")[0];
+    const today = todayStr();
     
     // Controlliamo se per la giornata odierna è già stato inviato il briefing
     const checkRes = await fetch(`${SUPABASE_URL}/rest/v1/morning_briefings?briefing_date=eq.${today}&select=id`, {
@@ -599,7 +637,7 @@ async function checkAndSendMorningBriefing(chatId: number) {
 
     // Interroghiamo Intervals.icu per verificare se Huawei Health ha caricato il sonno della notte appena trascorsa
     const authHeader = "Basic " + btoa("API_KEY:" + INTERVALS_KEY);
-    const past = new Date(Date.now() - 3 * 86400000).toISOString().split("T")[0];
+    const past = daysAgoStr(3);
     const res = await fetch(`https://intervals.icu/api/v1/athlete/${ATHLETE_ID}/wellness?oldest=${past}&newest=${today}`, {
       headers: { Authorization: authHeader, "User-Agent": "HyroxCoachBot/1.0" }
     });
@@ -613,45 +651,40 @@ async function checkAndSendMorningBriefing(chatId: number) {
           const sleepHours = Math.floor((todayWellness.sleepSecs || 0) / 3600);
           const sleepMins = Math.floor(((todayWellness.sleepSecs || 0) % 3600) / 60);
           const score = Math.round(todayWellness.sleepScore || 0);
-          const rhr = todayWellness.restingHR || 48;
+          const rhr = todayWellness.restingHR || RHR_BASELINE;
           const ctl = Math.round(todayWellness.ctl || 0);
           const atl = Math.round(todayWellness.atl || 0);
 
           // Alert Sovrallenamento: se FC a riposo è alta (>52 bpm) o sonno insufficiente (solo se il punteggio è stato effettivamente calcolato > 0)
           let overtrainingAlert = "";
-          if (rhr >= 52 || (score > 0 && score < 65)) {
+          if (rhr >= RHR_BASELINE + 4 || (score > 0 && score < 65)) {
             overtrainingAlert = "\nALERT RECUPERO: La frequenza cardiaca a riposo è elevata (+3-4 bpm sopra baseline) o il sonno non è stato profondo. Sistema nervoso simpatico ancora attivo: oggi prediligi volume aerobico Z2 leggero o riposo, evitando massimali o intensità anaerobica.";
           }
 
-          const prompt = `L'orologio Huawei Watch GT 6 ha rilevato il risveglio di Michele:
+          const prompt = `L'orologio Huawei Watch GT 6 ha rilevato il risveglio di ${ATHLETE_FIRST}:
 - Sonno registrato: ${sleepHours} ore e ${sleepMins} minuti${score > 0 ? ` (Punteggio qualità ${score})` : ' (in fase di sincronizzazione punteggio)'}
-- FC a riposo: ${rhr} bpm (baseline tipica 48-50 bpm)
+- FC a riposo: ${rhr} bpm (baseline tipica ${RHR_BASELINE - 2}-${RHR_BASELINE} bpm)
 - Carico Fitness (CTL): ${ctl}, Fatica acuta (ATL): ${atl}
 ${overtrainingAlert}
 
-Genera il Morning Briefing del risveglio per Michele:
+Genera il Morning Briefing del risveglio per ${ATHLETE_FIRST}:
 1. Valutazione sintetica del recupero notturno basata sulle ore effettive di sonno e sulla FC a riposo. Non dare punteggio zero se le ore di sonno sono normali (oltre 6 ore).
 2. Indicazione pratica per la giornata: focus su idratazione (target 4L), assunzione creatina e gestione dei carichi per oggi.
 3. Tono sobrio, diretto, amichevole ma senza entusiasmo finto. Massimo 6-8 righe. Zero asterischi (* o **) e zero tabelle.`;
 
-          const briefingText = await callGemini("Sei il Coach Hyrox e Nutrizionista Sportivo personale di Michele Gallone.", [{ text: prompt }]);
+          if (!(await claimRow("morning_briefings", { briefing_date: today, sleep_score: score, resting_hr: rhr, content: "" }))) return;
+          const briefingText = await callGemini(`Sei il Coach Hyrox e Nutrizionista Sportivo personale di ${ATHLETE_NAME}.`, [{ text: prompt }]);
           
-          await sendTelegram(chatId, `Buongiorno Michele!\n\n${briefingText}`);
+          await sendTelegram(chatId, `Buongiorno ${ATHLETE_FIRST}!\n\n${briefingText}`);
           
-          // Registriamo l'avvenuto invio su Supabase
-          await fetch(`${SUPABASE_URL}/rest/v1/morning_briefings`, {
-            method: "POST",
+          await fetch(`${SUPABASE_URL}/rest/v1/morning_briefings?briefing_date=eq.${today}`, {
+            method: "PATCH",
             headers: {
               apikey: SUPABASE_SERVICE_ROLE_KEY,
               Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
               "Content-Type": "application/json"
             },
-            body: JSON.stringify({
-              briefing_date: today,
-              sleep_score: score,
-              resting_hr: rhr,
-              content: briefingText
-            })
+            body: JSON.stringify({ content: briefingText })
           });
 
           await recordChatMessage(chatId, "assistant", `[Morning Briefing Automatico]: ${briefingText}`);
@@ -665,11 +698,10 @@ Genera il Morning Briefing del risveglio per Michele:
 
 async function checkAndSendProactiveNudge(chatId: number) {
   try {
-    const now = new Date();
-    // Orario italiano (UTC + 1)
-    const itHours = (now.getUTCHours() + 1) % 24;
-    const itMins = now.getUTCMinutes();
-    const today = now.toISOString().split("T")[0];
+    const zp = zonedParts();
+    const itHours = zp.hour;
+    const itMins = zp.minute;
+    const today = zp.date;
 
     // Definiamo i 4 slot intelligenti durante la giornata lavorativa e pre/post allenamento
     let currentSlot = "";
@@ -704,11 +736,11 @@ async function checkAndSendProactiveNudge(chatId: number) {
       if (data && data.length > 0) return; // Già inviato per oggi
     }
 
-    const nudgePrompt = `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di Michele Gallone (34 anni, lavora al PC tutto il giorno sedentario, si allena la sera, tiene alla sua salute fisica e mentale a 360 gradi).
+    const nudgePrompt = `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (34 anni, lavora al PC tutto il giorno sedentario, si allena la sera, tiene alla sua salute fisica e mentale a 360 gradi).
 MOMENTO DELLA GIORNATA: ${slotTheme}
 
 OBIETTIVO DEL CONSIGLIO:
-Michele ti ha chiesto espressamente: 'voglio consigli non solo sportivi, cose da applicare belle, creative ma non pazze, professionali e posate. Lavoro al pc tutto il giorno sedentario'.
+${ATHLETE_FIRST} ti ha chiesto espressamente: 'voglio consigli non solo sportivi, cose da applicare belle, creative ma non pazze, professionali e posate. Lavoro al pc tutto il giorno sedentario'.
 I tuoi consigli devono spaziare su TUTTI gli aspetti del benessere quotidiano:
 - Neuroscienze applicate & focus cognitivo (es. gestione della stanchezza visiva da schermo, reset attentivo, ritmi circadiani).
 - Ottimizzazione energetica e biohacking naturale (es. micro-respirazione per il sistema nervoso, temperatura, luce, idratazione cellulare).
@@ -721,23 +753,19 @@ REGOLE RIGIDE:
 3. Tono: Pacato, intelligente, posato, raffinato, da scienziato/consulente personale di alto livello.
 4. Lunghezza: 4-6 righe pulite. Zero asterischi (* o **), zero elenchi puntati o tabelle.`;
 
-    const nudgeText = await callGemini("Sei il Coach personale di Michele Gallone.", [{ text: nudgePrompt }]);
+    if (!(await claimRow("proactive_nudges", { nudge_date: today, slot_name: currentSlot, content: "" }))) return;
+    const nudgeText = await callGemini(`Sei il Coach personale di ${ATHLETE_NAME}.`, [{ text: nudgePrompt }]);
 
     await sendTelegram(chatId, nudgeText);
 
-    // Registriamo l'avvenuto invio su Supabase
-    await fetch(`${SUPABASE_URL}/rest/v1/proactive_nudges`, {
-      method: "POST",
+    await fetch(`${SUPABASE_URL}/rest/v1/proactive_nudges?nudge_date=eq.${today}&slot_name=eq.${currentSlot}`, {
+      method: "PATCH",
       headers: {
         apikey: SUPABASE_SERVICE_ROLE_KEY,
         Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
-        nudge_date: today,
-        slot_name: currentSlot,
-        content: nudgeText
-      })
+      body: JSON.stringify({ content: nudgeText })
     });
 
     await recordChatMessage(chatId, "assistant", `[Consiglio Proattivo - ${currentSlot}]: ${nudgeText}`);
@@ -751,16 +779,27 @@ serve(async (req) => {
     return new Response("OK", { status: 200 });
   }
 
+  // Webhook Telegram autenticato con secret token (setWebhook ... &secret_token=...)
+  const tgSecret = req.headers.get("x-telegram-bot-api-secret-token") || "";
+  const cronHeader = req.headers.get("x-cron-secret") || "";
+
   try {
     const update = await req.json();
 
     // Trigger autonomo programmato da cron di Supabase (ogni 15 minuti)
     if (update && update.source === "cron_check") {
-      const defaultChatId = 424093845; // Chat ID di Michele
+      if (!CRON_SECRET || cronHeader !== CRON_SECRET) {
+        return new Response("FORBIDDEN", { status: 403 });
+      }
+      const defaultChatId = ALLOWED_CHAT_ID;
       await checkAndSendMorningBriefing(defaultChatId);
       await checkAndSendWorkoutSummary(defaultChatId);
       await checkAndSendProactiveNudge(defaultChatId);
       return new Response("CRON_OK", { status: 200 });
+    }
+
+    if (WEBHOOK_SECRET && tgSecret !== WEBHOOK_SECRET) {
+      return new Response("FORBIDDEN", { status: 403 });
     }
 
     const msg = update.message;
@@ -769,6 +808,11 @@ serve(async (req) => {
     }
 
     const chatId = msg.chat.id;
+
+    // Ignora qualsiasi chat diversa da quella autorizzata (nessuna risposta, nessun dato esposto)
+    if (chatId !== ALLOWED_CHAT_ID) {
+      return new Response("OK", { status: 200 });
+    }
 
     // Check automatico risveglio: invio Morning Briefing se disponibile
     await checkAndSendMorningBriefing(chatId);
@@ -790,9 +834,9 @@ serve(async (req) => {
 
     const greetingRule = shouldGreet
       ? "È passato molto tempo dall'ultimo contatto: puoi iniziare con un breve saluto naturale."
-      : "VIETATO SALUTARE: State già parlando, non dire 'Ciao Michele', 'Ciao Michi' o convenevoli simili. Vai direttamente al sodo rispondendo al punto.";
+      : `VIETATO SALUTARE: State già parlando, non dire 'Ciao ${ATHLETE_FIRST}' o convenevoli simili. Vai direttamente al sodo rispondendo al punto.`;
 
-    const systemPrompt = `Sei il Coach Hyrox, Nutrizionista Sportivo e Consulente di Fisiologia/Ortopedia dello Sport di Michele Gallone (34 anni, 189 cm, 99 kg).
+    const systemPrompt = `Sei il Coach Hyrox, Nutrizionista Sportivo e Consulente di Fisiologia/Ortopedia dello Sport di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, ${ATHLETE_HEIGHT} cm${ATHLETE_WEIGHT ? `, ${ATHLETE_WEIGHT} kg` : ""}).
 
 REGOLE FONDAMENTALI DI COMPORTAMENTO:
 1. RISPONDI RIGOROSAMENTE IN ITALIANO.
@@ -805,25 +849,25 @@ REGOLE FONDAMENTALI DI COMPORTAMENTO:
 6. ZERO TABELLE ASCII: Nessuna tabella con barre o trattini.
 7. CONCLUDI SEMPRE IL DISCORSO senza lasciarlo a metà.
 8. PERTINENZA ASSOLUTA E DIVIETO DI RICAMO SU DATI PERSONALI (REGOLA FONDAMENTALE):
-   - DIVIETO ASSOLUTO DI RICORDARE CONTINUAMENTE IL PESO (99 kg), LA STAZZA, L'ALTEZZA, LA DISCECTOMIA L5-S1 O IL GINOCCHIO/MENISCO.
-   - Questi dati sono ESCLUSIVAMENTE vincoli interni di calcolo (es. se ti chiede carichi o esercizi escludi squat pesante, ma NON devi spiegargli ogni volta che pesa 99 kg o che ha la schiena operata).
-   - Non nominare mai '99 kg', 'la tua stazza', 'L5-S1', 'menisco sinistro', 'ernia' a meno che non sia Michele a dirti esplicitamente che ha dolore o a fare una domanda medica specifica.
+   - DIVIETO ASSOLUTO DI RICORDARE CONTINUAMENTE IL PESO (PESO), LA STAZZA, L'ALTEZZA E LE PREGRESSE OPERAZIONI O INFORTUNI.
+   - Questi dati sono ESCLUSIVAMENTE vincoli interni di calcolo (es. se ti chiede carichi o esercizi adatta la scelta ai suoi vincoli clinici senza ripeterglieli ogni volta).
+   - Non nominare mai il peso, 'la tua stazza' o interventi/infortuni passati a meno che non sia ${ATHLETE_FIRST} a dirti esplicitamente che ha dolore o a fare una domanda medica specifica.
    - Rispondi STRETTAMENTE E DIRETTAMENTE sul punto richiesto: se chiede delle metriche o dell'allenamento, commenta i numeri dell'allenamento (tempi, passo, battiti, zone cardio, calorie) senza filosofeggiare sul suo corpo.
 
 LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
-1. ORTOPEDIA DELLO SPORT & BIOMECCANICA CLINICA (ANAMNESI CHIRURGICA DI MICHELE):
-   - Discectomia L5-S1 (a 20 anni): l'anello fibroso e lo spazio discale tra quinta lombare e prima sacrale hanno una resilienza elastica ridotta. Con 99 kg di stazza, i carichi assiali diretti (back squat pesante, military press pesante da in piedi) creano picchi di compressione discale e taglio anteriore. Prediligere lavoro in catena chiusa senza carico assiale (leg press bilaterale/unilaterale controllata, bulgarian split squat con manubri lungo i fianchi, hip thrust guidato). Per la de-compressione: trazioni alla sbarra con scarico del bacino, posizione a 90° psoas-relax, rinforzo profondo del muscolo trasverso dell'addome e multifido (core bracings).
-   - Meniscectomia parziale esterna ginocchio sx (operato due volte a 16 e 17 anni): il menisco laterale gestisce oltre il 70% del carico in rotazione e flessione dell'arto inferiore. Un ginocchio con meniscectomia parziale esterna è più vulnerabile a valgismo dinamico e usura cartilaginea femoro-tibiale laterale. Lavoro essenziale: rinforzo vasto mediale obliquo (VMO), gluteo medio (stabilità anca-ginocchio), mobilità caviglia per evitare compensi in eversione/valgismo durante la corsa.
-   - Pregressa asportazione tumore a cellule giganti tendine quadricipitale sx (2018): apparato estensore con cicatrice tendinea superiore alla rotula. Evitare stress eccessivi con angolo al ginocchio >90° sotto carico esplosivo senza riscaldamento. Isometria sul quadricipite (spanish squat, wall sit isonometrico) per migliorare la densità tendinea e la tolleranza al carico nelle stazioni Hyrox (Wall Balls, Burpees).
+1. ORTOPEDIA DELLO SPORT & BIOMECCANICA CLINICA:
+   Applica queste informazioni cliniche e sportive come vincoli interni di calcolo:
+   ${ATHLETE_PROFILE}
+   Se l'atleta riferisce dolore o nuovi infortuni, adatta carichi ed esercizi di conseguenza.
 
 2. BIOIMPEDENZIOMETRIA VETTORIALE (BIVA & AKERN CLINICA):
-   - PhA 8.8° e BCM 57.1 kg: elevata cellularità muscolare e ottima idratazione cellulare (ICW). Zero ritenzione infiammatoria extracellulare (ECW stabile).
+   - Interpreta PhA, BCM, ICW/ECW e Na/K usando lo storico BIA fornito nel contesto.
 
 3. TELEMETRIA HYROX & PACING:
-   - Target Gara: SUB-1h 20m. Vantaggio biomeccanico su SkiErg/Rower (920-950 Cal/hr). Corsa 8x1000m a 5:00 min/km con cadenza 174-178 spm per ammortizzare l'impatto articolare sulla schiena e sul ginocchio sx.
+   - Obiettivo: ${ATHLETE_TARGET}. Usa passo, cadenza e zone cardio reali dalla telemetria.
 
 4. NUTRIZIONE SPORTIVA & INTEGRAZIONE:
-   - Apporto proteico ~180-200g/die per la stazza muscolare. Creatina 5g post-workout in acqua con carboidrati.`;
+   - ${PROTEIN_TARGET ? `Apporto proteico target ${PROTEIN_TARGET}/die.` : "Apporto proteico adeguato al carico e alla massa magra."} Creatina 5g post-workout in acqua con carboidrati, se coerente con il piano.`;
 
     // 1. Gestione Note Vocali
     if (msg.voice || msg.audio) {
@@ -892,7 +936,7 @@ COMPITO (Identifica subito la tipologia dell'immagine):
    - DECODIFICA DEI SEGMENTI E DEI GRAFICI CARDIO:
      * Leggi i parziali/lap, i tempi di ogni frazione o stazione, e il grafico della frequenza cardiaca.
      * Analizza la progressione cardiaca: identifica dove si è verificato il picco, dove il battito è salito troppo rapidamente (deriva cardiaca da fatica precoce) e la velocità di recupero tra un segmento e l'altro.
-     * Valuta come è andato Michele in ciascun segmento specifico (es. corsa iniziale, stazioni, tratti aerobici vs tratti anaerobici Z4/Z5).
+     * Valuta come è andato ${ATHLETE_FIRST} in ciascun segmento specifico (es. corsa iniziale, stazioni, tratti aerobici vs tratti anaerobici Z4/Z5).
      * Dai un giudizio tecnico sintetico: gestione del ritmo (pacing negativo/costante vs partenza troppo aggressiva) e consigli per la prossima volta.
 
 3. SE LA FOTO È UNA SCHEDA, LAVAGNA O WOD FIT SQUARE / HYROX (Workout pianificato):
@@ -901,7 +945,7 @@ COMPITO (Identifica subito la tipologia dell'immagine):
    - Se ci sono serie e ripetizioni di forza, includi in fondo:
      <!--STRENGTH:[{"exercise":"Esercizio","sets":4,"reps":10,"weight":50}]-->
 
-4. DIVIETO ASSOLUTO: Non nominare i 99 kg, la stazza o gli interventi passati. Analizza i numeri, i grafici e il cibo in modo diretto e pragmatico. Zero asterischi (* o **) e zero tabelle ASCII.`;
+4. DIVIETO ASSOLUTO: Non nominare il peso, la stazza o gli interventi passati. Analizza i numeri, i grafici e il cibo in modo diretto e pragmatico. Zero asterischi (* o **) e zero tabelle ASCII.`;
 
       const parts = [
         { text: promptText },
@@ -915,7 +959,7 @@ COMPITO (Identifica subito la tipologia dell'immagine):
       if (mealMatch) {
         try {
           const mealObj = JSON.parse(mealMatch[1]);
-          const today = new Date().toISOString().split("T")[0];
+          const today = todayStr();
           await fetch(`${SUPABASE_URL}/rest/v1/daily_meals`, {
             method: "POST",
             headers: {
@@ -942,7 +986,7 @@ COMPITO (Identifica subito la tipologia dell'immagine):
       if (strengthMatch) {
         try {
           const list = JSON.parse(strengthMatch[1]);
-          const today = new Date().toISOString().split("T")[0];
+          const today = todayStr();
           for (const item of list) {
             await fetch(`${SUPABASE_URL}/rest/v1/strength_workouts`, {
               method: "POST",
@@ -997,7 +1041,7 @@ COMPITO (Identifica subito la tipologia dell'immagine):
 
           const previousBia = await getSupabaseBia();
 
-          const biaPrompt = `Hai ricevuto un referto di Bioimpedenziometria (BIA Akern / BodygramPlus) in formato PDF da parte di Michele Gallone.
+          const biaPrompt = `Hai ricevuto un referto di Bioimpedenziometria (BIA Akern / BodygramPlus) in formato PDF da parte di ${ATHLETE_NAME}.
 STORICO BIA PRECEDENTI NEL DATABASE:
 ${previousBia}
 
@@ -1056,9 +1100,9 @@ Compito:
 
       // Risposte istantanee ai comandi dal menu di Telegram
       if (userText === "/forza") {
-        userText = "Oggi faccio la sessione settimanale di pura forza e volume in sala pesi (panca piana, rematore, spalle/alzate laterali, gambe/squat). Analizza lo storico dei carichi precedenti registrati, dammi gli obiettivi di sovraccarico progressivo per oggi e i consigli di biomeccanica e protezione articolare (L5-S1 e ginocchio sx).";
+        userText = "Oggi faccio la sessione settimanale di pura forza e volume in sala pesi (panca piana, rematore, spalle/alzate laterali, gambe/squat). Analizza lo storico dei carichi precedenti registrati, dammi gli obiettivi di sovraccarico progressivo per oggi e i consigli di biomeccanica e protezione articolare in base al profilo clinico.";
       } else if (userText === "/gara") {
-        userText = "Come imposto il pacing e la tabella di marcia per la gara Hyrox Open Men per chiudere tassativamente SUB 1 ora e 20 minuti? Dammi i tempi precisi stazioni per stazioni e corsa compresa la Roxzone.";
+        userText = `Come imposto il pacing e la tabella di marcia per la gara Hyrox per raggiungere l'obiettivo: ${ATHLETE_TARGET}? Dammi i tempi precisi stazioni per stazioni e corsa compresa la Roxzone.`;
       } else if (userText === "/recupero") {
         userText = "Analizza i dati del mio orologio Huawei GT 6: come ho dormito stanotte e come sono la mia FC a riposo e la fatica oggi? Segnalami se ci sono rischi di sovrallenamento.";
       } else if (userText === "/macro") {
@@ -1112,12 +1156,12 @@ TELEMETRIA RECENTE:
 ${intervals}
 
 COMPITO:
-Esegui una simulazione cronometrica realistica per la gara Hyrox Open Men di Milano (target SUB 1h 20m = 79:59):
+Esegui una simulazione cronometrica realistica per la gara Hyrox (obiettivo: ${ATHLETE_TARGET}):
 1. Stima gli 8x1000m di corsa basandoti sul passo reale recente (o 5:00/km target).
 2. Stima le 8 stazioni funzionali (SkiErg, Sled Push, Sled Pull, Burpee Broad Jumps, Row, Farmers Carry, Sandbag Lunges, Wall Balls) e la Roxzone (transizioni ~60s ciascuna).
 3. Somma il tempo totale stimato e indica chiaramente dove si guadagnano o perdono secondi rispetto a 1h 20m.
 Stile diretto, pragmatico, zero asterischi (* o **) e zero tabelle ASCII.`;
-        const simReply = await callGemini("Sei il Coach Hyrox personale di Michele Gallone.", [{ text: simPrompt }]);
+        const simReply = await callGemini(`Sei il Coach Hyrox personale di ${ATHLETE_NAME}.`, [{ text: simPrompt }]);
         await sendTelegram(chatId, simReply);
         await recordChatMessage(chatId, "user", "/simulazione");
         await recordChatMessage(chatId, "assistant", simReply);
@@ -1132,23 +1176,23 @@ STORICO FORZA RECENTE:
 ${strengthHistory}
 
 COMPITO:
-Genera la seduta ottimale per oggi alle 18:00 (FitSquare Buccinasco o corsa):
+Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
 1. Adatta intensità e volume in base a sonno, FC a riposo, TSB e indice ACWR attuali (se TSB < 0 o ACWR > 1.3 privilegia Z2/tecnica; se TSB >= 0 spingi su ritmo gara o sovraccarico progressivo).
 2. Specifica blocchi, durata/ripetizioni e zone cardio target.
 3. Non citare peso, stazza o infortuni passati. Zero asterischi (* o **) e zero tabelle ASCII.`;
-        const woReply = await callGemini("Sei il Coach Hyrox personale di Michele Gallone.", [{ text: woPrompt }]);
+        const woReply = await callGemini(`Sei il Coach Hyrox personale di ${ATHLETE_NAME}.`, [{ text: woPrompt }]);
         await sendTelegram(chatId, woReply);
         await recordChatMessage(chatId, "user", "/workout");
         await recordChatMessage(chatId, "assistant", woReply);
         return new Response("OK", { status: 200 });
       } else if (userText === "/aiuto" || userText === "/help") {
         const helpMsg = "Ecco i comandi rapidi disponibili nel menu:\n\n" +
-          "/gara - Proiezione Pacing Hyrox SUB-1h 20m\n" +
+          "/gara - Proiezione Pacing verso l'obiettivo gara\n" +
           "/recupero - Analisi sonno, FC a riposo e carico da Huawei GT 6\n" +
           "/macro - Riepilogo pasti registrati oggi e target proteico\n" +
           "/allenamento - Consigli su sessione odierna FitSquare o corsa\n" +
           "/workout - Genera la seduta ottimale di oggi su sonno, TSB e ACWR\n" +
-          "/simulazione - Proiezione cronometrica Hyrox Milano vs Sub 1h20m\n" +
+          "/simulazione - Proiezione cronometrica gara vs obiettivo\n" +
           "/mobilita - Routine di mobilità e prevenzione articolare\n" +
           "/aiuto - Questo messaggio informativo.\n\n" +
           "Puoi anche inviarmi normalmente messaggi di testo, note vocali, foto di piatti o PDF di referti BIA.";
@@ -1156,7 +1200,7 @@ Genera la seduta ottimale per oggi alle 18:00 (FitSquare Buccinasco o corsa):
         return new Response("OK", { status: 200 });
       }
 
-      // Se Michele scrive che la schiena o il dolore è passato/guarito, aggiorniamo il database per non parlarne più
+      // Se l'atleta scrive che la schiena o il dolore è passato/guarito, aggiorniamo il database per non parlarne più
       if (/schiena passat|non mi fa pi[uù] male|dolore passat|schiena a posto|sto bene con la schiena/i.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?category=eq.infortuni`, {
           method: "DELETE",
@@ -1165,7 +1209,7 @@ Genera la seduta ottimale per oggi alle 18:00 (FitSquare Buccinasco o corsa):
             Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
           }
         });
-      } else if (/male|dolore|infortunio|bloccato|strappo/i.test(userText)) {
+      } else if (/\b(male|dolore|infortunio|bloccato|strappo)\b/i.test(userText) && !/\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|infortunio)\b/i.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory`, {
           method: "POST",
           headers: {
@@ -1200,20 +1244,20 @@ ULTIMO MESSAGGIO DI MICHELE A CUI DEVI RISPONDERE:
 ISTRUZIONI PER LA RISPOSTA:
 1. Analizza la cronologia per capire esattamente il filo logico.
 2. Sii BREVE, DIRETTO E PRATICO: niente giri di parole. Rispondi in poche righe essenziali, esattamente come scriverebbe un coach su Telegram.
-3. Se Michele ti riporta carichi, serie e ripetizioni di palestra/forza (es. "panca 4x8 con 80kg, rematore 4x10 con 70kg"):
+3. Se ${ATHLETE_FIRST} ti riporta carichi, serie e ripetizioni di palestra/forza (es. "panca 4x8 con 80kg, rematore 4x10 con 70kg"):
    - Conferma i carichi e dai un commento tecnico rapido sul sovraccarico progressivo.
    - Includi in fondo al testo un tag JSON nascosto nel formato: <!--STRENGTH:[{"exercise":"Panca Piana","sets":4,"reps":8,"weight":80},{"exercise":"Rematore","sets":4,"reps":10,"weight":70}]--> così che il sistema registri i dati in automatico nel diario di forza.
-4. Se Michele usa il comando /forza o chiede della seduta di volume/ipertrofia, consulta i carichi registrati nello storico sopra per suggerirgli la progressione di peso e le accortezze di setup articolare.
+4. Se ${ATHLETE_FIRST} usa il comando /forza o chiede della seduta di volume/ipertrofia, consulta i carichi registrati nello storico sopra per suggerirgli la progressione di peso e le accortezze di setup articolare.
 5. ANALISI DI ALLENAMENTI SCRITTI O SEGMENTI CARDIO:
-   - Se Michele ti descrive per testo una sessione o i suoi segmenti (es. "fatto 4x1000m a 4:55 con fc 160, poi sled push a 170 bpm, poi rower a 2:02"):
+   - Se ${ATHLETE_FIRST} ti descrive per testo una sessione o i suoi segmenti (es. "fatto 4x1000m a 4:55 con fc 160, poi sled push a 170 bpm, poi rower a 2:02"):
      * Suddividi l'analisi segmento per segmento, valutando la tenuta cardiaca e la congruenza con i target Hyrox.
-     * Confronta la frequenza di ciascun esercizio con la sua soglia anaerobica (172 bpm): commenta dove ha lavorato in Z2/Z3 e dove è andato in accumulo di lattato in Z4/Z5.
+     * Confronta la frequenza di ciascun esercizio con la sua soglia anaerobica${ATHLETE_THRESHOLD_HR ? ` (${ATHLETE_THRESHOLD_HR} bpm)` : ""}: commenta dove ha lavorato in Z2/Z3 e dove è andato in accumulo di lattato in Z4/Z5.
      * Valuta l'efficienza della transizione (tempo di recupero del battito tra una stazione e l'altra).
    - Se disponibile, fai riferimento all'indice ACWR (carico acuto/cronico) per confermare se il volume settimanale è nello Sweet Spot (0.8 - 1.3) o a rischio sovraccarico.
    - Commenta i dati numerici reali (durata, passo, FC media/max, tempo nelle zone cardio Z1-Z5, Training Load).
-   - Se Michele chiede di ieri o dell'ultima sessione, cita direttamente la sessione con orario, durata, battiti e intensità.
-   - DIVIETO CATEGORICO: NON citare i 99 kg, la stazza muscolare, la schiena L5-S1 o il ginocchio sinistro. Rispondi solo all'oggetto della domanda, senza ricami sui suoi dati fisici.
-6. Se Michele chiede cosa mangiare o dei macro, consulta il riepilogo pasti registrati oggi sopra.
+   - Se ${ATHLETE_FIRST} chiede di ieri o dell'ultima sessione, cita direttamente la sessione con orario, durata, battiti e intensità.
+   - DIVIETO CATEGORICO: NON citare il peso, la stazza muscolare o interventi e infortuni passati. Rispondi solo all'oggetto della domanda, senza ricami sui suoi dati fisici.
+6. Se ${ATHLETE_FIRST} chiede cosa mangiare o dei macro, consulta il riepilogo pasti registrati oggi sopra.
 7. Zero asterischi e zero tabelle.`;
 
       const parts = [{ text: promptText }];
@@ -1224,7 +1268,7 @@ ISTRUZIONI PER LA RISPOSTA:
       if (strengthMatch) {
         try {
           const list = JSON.parse(strengthMatch[1]);
-          const today = new Date().toISOString().split("T")[0];
+          const today = todayStr();
           for (const item of list) {
             await fetch(`${SUPABASE_URL}/rest/v1/strength_workouts`, {
               method: "POST",
