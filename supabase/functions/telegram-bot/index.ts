@@ -530,29 +530,43 @@ async function callGemini(systemPrompt: string, parts: any[]): Promise<string> {
   return "C'è stato un rallentamento momentaneo, riprova tra 3 secondi!";
 }
 
-async function checkAndSendWorkoutSummary(chatId: number) {
+// Dati nuovi (sonno, allenamenti) da integrare in una conversazione già in corso.
+// text: contesto da passare a Gemini; commit(): da chiamare DOPO aver risposto, segna i dati come consegnati.
+type Fresh = { text: string; commit: () => Promise<void> } | null;
+
+const ACTIVE_CONVERSATION_MIN = 45;
+
+async function isConversationActive(chatId: number): Promise<boolean> {
+  const last = await getLastMessageTime(chatId);
+  return !!last && (Date.now() - last.getTime()) < ACTIVE_CONVERSATION_MIN * 60000;
+}
+
+// inline=true: restituisce i dati da integrare nella risposta (nessun messaggio separato).
+// inline=false (cron): invia un debriefing a parte, ma solo se non si sta già chiacchierando.
+async function checkAndSendWorkoutSummary(chatId: number, inline = false): Promise<Fresh> {
   try {
     const authHeader = "Basic " + btoa("API_KEY:" + INTERVALS_KEY);
     const today = todayStr();
     const past = daysAgoStr(2);
 
+    if (!inline && await isConversationActive(chatId)) return null;
+
     const actRes = await fetch(`https://intervals.icu/api/v1/athlete/${ATHLETE_ID}/activities?oldest=${past}&newest=${today}`, {
       headers: { Authorization: authHeader, "User-Agent": "HyroxCoachBot/1.0" }
     });
-    if (!actRes.ok) return;
+    if (!actRes.ok) return null;
 
     const actList = await actRes.json();
-    if (!actList || actList.length === 0) return;
+    if (!actList || actList.length === 0) return null;
 
-    // Filtriamo gli allenamenti di oggi o delle ultime 6 ore
+    // Filtriamo gli allenamenti delle ultime 6 ore
     const recentActs = actList.filter((a: any) => {
       const actTime = new Date(a.start_date_local).getTime();
       return (Date.now() - actTime) < 6 * 3600 * 1000;
     });
+    if (recentActs.length === 0) return null;
 
-    if (recentActs.length === 0) return;
-
-    // Controlliamo quali attività sono già state notificate
+    // Attività già consegnate
     const procRes = await fetch(`${SUPABASE_URL}/rest/v1/processed_activities?select=id`, {
       headers: {
         apikey: SUPABASE_SERVICE_ROLE_KEY,
@@ -564,38 +578,45 @@ async function checkAndSendWorkoutSummary(chatId: number) {
       const data = await procRes.json();
       data.forEach((p: any) => processedIds.add(p.id));
     }
-
     const candidates = recentActs.filter((a: any) => !processedIds.has(String(a.id)));
-    const unnotified: any[] = [];
-    for (const a of candidates) {
-      if (await claimRow("processed_activities", { id: String(a.id) })) unnotified.push(a);
-    }
-    if (unnotified.length === 0) return;
+    if (candidates.length === 0) return null;
 
-    // Raggruppiamo tutte le attività svolte nella stessa finestra oraria (entro 2 ore l'una dall'altra)
-    // es. Sessione Palestra/Forza + HIIT/Hyrox
-    let totalMovingSecs = 0;
-    let totalCalories = 0;
-    let maxHrEver = 0;
-    let detailsList: string[] = [];
-
-    for (const act of unnotified) {
-      totalMovingSecs += (act.moving_time || 0);
-      totalCalories += (act.calories || 0);
-      if (act.max_heartrate && act.max_heartrate > maxHrEver) {
-        maxHrEver = act.max_heartrate;
+    const claimAll = async (): Promise<any[]> => {
+      const mine: any[] = [];
+      for (const a of candidates) {
+        if (await claimRow("processed_activities", { id: String(a.id) })) mine.push(a);
       }
-      const movingMins = Math.floor((act.moving_time || 0) / 60);
-      const movingSecs = (act.moving_time || 0) % 60;
-      const distKm = act.distance ? `${(act.distance / 1000).toFixed(2)} km` : "N/D";
-      detailsList.push(`- ${act.name || act.type} (iniziato alle ${act.start_date_local?.substring(11, 16)}): Durata ${movingMins}m ${movingSecs}s, Distanza ${distKm}, FC media ${act.average_heartrate || 'N/D'} bpm (max ${act.max_heartrate || 'N/D'} bpm), Calorie ${act.calories || 0} kcal.`);
+      return mine;
+    };
+
+    const describe = (list: any[]) => {
+      let totalMovingSecs = 0, totalCalories = 0, maxHrEver = 0;
+      const detailsList: string[] = [];
+      for (const act of list) {
+        totalMovingSecs += (act.moving_time || 0);
+        totalCalories += (act.calories || 0);
+        if (act.max_heartrate && act.max_heartrate > maxHrEver) maxHrEver = act.max_heartrate;
+        const movingMins = Math.floor((act.moving_time || 0) / 60);
+        const movingSecs = (act.moving_time || 0) % 60;
+        const distKm = act.distance ? `${(act.distance / 1000).toFixed(2)} km` : "N/D";
+        detailsList.push(`- ${act.name || act.type} (iniziato alle ${act.start_date_local?.substring(11, 16)}): Durata ${movingMins}m ${movingSecs}s, Distanza ${distKm}, FC media ${act.average_heartrate || 'N/D'} bpm (max ${act.max_heartrate || 'N/D'} bpm), Calorie ${act.calories || 0} kcal.`);
+      }
+      return `${detailsList.join("\n")}\nTOTALE COMBINATO: Durata ${Math.floor(totalMovingSecs / 60)} minuti, Calorie ${totalCalories} kcal, FC max ${maxHrEver} bpm.`;
+    };
+
+    if (inline) {
+      return {
+        text: `ALLENAMENTO APPENA SINCRONIZZATO dallo smartwatch (${candidates.length} blocchi):\n${describe(candidates)}`,
+        commit: async () => { await claimAll(); }
+      };
     }
 
-    const totMins = Math.floor(totalMovingSecs / 60);
+    const unnotified = await claimAll();
+    if (unnotified.length === 0) return null;
+
     const summaryPrompt = `${ATHLETE_FIRST} ha appena terminato la sessione di allenamento con il suo smartwatch Huawei Watch GT 6 (sincronizzato su Intervals.icu).
 ALLENAMENTI SVOLTI NELLA STESSA SESSIONE (${unnotified.length} blocchi combinati):
-${detailsList.join("\n")}
-TOTALE COMBINATO: Durata ${totMins} minuti, Calorie bruciate ${totalCalories} kcal, FC max raggiunta ${maxHrEver} bpm.
+${describe(unnotified)}
 
 Compito da Coach e Nutrizionista Sportivo:
 1. Fai un debriefing unico, combinato e integrato della sessione appena conclusa (se ci sono 2 o più blocchi come palestra + HIIT, commenta come hanno interagito).
@@ -608,20 +629,19 @@ Compito da Coach e Nutrizionista Sportivo:
 4. Tono sobrio, diretto, incisivo. Zero asterischi (* o **), zero tabelle ASCII. Massimo 8-10 righe.`;
 
     const summaryText = await callGemini(`Sei il Coach Hyrox e Nutrizionista Sportivo personale di ${ATHLETE_NAME}.`, [{ text: summaryPrompt }]);
-
     await sendTelegram(chatId, `Debriefing Post-Allenamento:\n\n${summaryText}`);
-
     await recordChatMessage(chatId, "assistant", `[Debriefing Post-Allenamento Combinato]: ${summaryText}`);
   } catch (e) {
     console.error("Workout summary error", e);
   }
+  return null;
 }
 
-async function checkAndSendMorningBriefing(chatId: number) {
+async function checkAndSendMorningBriefing(chatId: number, inline = false): Promise<Fresh> {
   try {
     const today = todayStr();
-    
-    // Controlliamo se per la giornata odierna è già stato inviato il briefing
+
+    // Già consegnato oggi?
     const checkRes = await fetch(`${SUPABASE_URL}/rest/v1/morning_briefings?briefing_date=eq.${today}&select=id`, {
       headers: {
         apikey: SUPABASE_SERVICE_ROLE_KEY,
@@ -630,70 +650,77 @@ async function checkAndSendMorningBriefing(chatId: number) {
     });
     if (checkRes.ok) {
       const data = await checkRes.json();
-      if (data && data.length > 0) {
-        return; // Già inviato per oggi
-      }
+      if (data && data.length > 0) return null;
     }
 
-    // Interroghiamo Intervals.icu per verificare se Huawei Health ha caricato il sonno della notte appena trascorsa
+    if (!inline && await isConversationActive(chatId)) return null;
+
     const authHeader = "Basic " + btoa("API_KEY:" + INTERVALS_KEY);
     const past = daysAgoStr(3);
     const res = await fetch(`https://intervals.icu/api/v1/athlete/${ATHLETE_ID}/wellness?oldest=${past}&newest=${today}`, {
       headers: { Authorization: authHeader, "User-Agent": "HyroxCoachBot/1.0" }
     });
+    if (!res.ok) return null;
+    const wList = await res.json();
+    if (!wList || wList.length === 0) return null;
 
-    if (res.ok) {
-      const wList = await res.json();
-      if (wList && wList.length > 0) {
-        const todayWellness = wList.find((w: any) => w.id === today);
-        // Se Huawei ha sincronizzato il sonno di oggi (sleepSecs > 0)
-        if (todayWellness && (todayWellness.sleepSecs || 0) > 10800) { // almeno 3 ore di sonno registrate
-          const sleepHours = Math.floor((todayWellness.sleepSecs || 0) / 3600);
-          const sleepMins = Math.floor(((todayWellness.sleepSecs || 0) % 3600) / 60);
-          const score = Math.round(todayWellness.sleepScore || 0);
-          const rhr = todayWellness.restingHR || RHR_BASELINE;
-          const ctl = Math.round(todayWellness.ctl || 0);
-          const atl = Math.round(todayWellness.atl || 0);
+    const todayWellness = wList.find((w: any) => w.id === today);
+    // Il sonno di oggi è stato sincronizzato (almeno 3 ore registrate)
+    if (!todayWellness || (todayWellness.sleepSecs || 0) <= 10800) return null;
 
-          // Alert Sovrallenamento: se FC a riposo è alta (>52 bpm) o sonno insufficiente (solo se il punteggio è stato effettivamente calcolato > 0)
-          let overtrainingAlert = "";
-          if (rhr >= RHR_BASELINE + 4 || (score > 0 && score < 65)) {
-            overtrainingAlert = "\nALERT RECUPERO: La frequenza cardiaca a riposo è elevata (+3-4 bpm sopra baseline) o il sonno non è stato profondo. Sistema nervoso simpatico ancora attivo: oggi prediligi volume aerobico Z2 leggero o riposo, evitando massimali o intensità anaerobica.";
-          }
+    const sleepHours = Math.floor((todayWellness.sleepSecs || 0) / 3600);
+    const sleepMins = Math.floor(((todayWellness.sleepSecs || 0) % 3600) / 60);
+    const score = Math.round(todayWellness.sleepScore || 0);
+    const rhr = todayWellness.restingHR || RHR_BASELINE;
+    const ctl = Math.round(todayWellness.ctl || 0);
+    const atl = Math.round(todayWellness.atl || 0);
 
-          const prompt = `L'orologio Huawei Watch GT 6 ha rilevato il risveglio di ${ATHLETE_FIRST}:
-- Sonno registrato: ${sleepHours} ore e ${sleepMins} minuti${score > 0 ? ` (Punteggio qualità ${score})` : ' (in fase di sincronizzazione punteggio)'}
+    let overtrainingAlert = "";
+    if (rhr >= RHR_BASELINE + 4 || (score > 0 && score < 65)) {
+      overtrainingAlert = "\nALERT RECUPERO: la frequenza cardiaca a riposo è elevata (+3-4 bpm sopra baseline) o il sonno non è stato profondo. Sistema nervoso simpatico ancora attivo: oggi prediligi volume aerobico Z2 leggero o riposo, evitando massimali o intensità anaerobica.";
+    }
+
+    const dataBlock = `- Sonno registrato: ${sleepHours} ore e ${sleepMins} minuti${score > 0 ? ` (Punteggio qualità ${score})` : ' (punteggio in sincronizzazione)'}
 - FC a riposo: ${rhr} bpm (baseline tipica ${RHR_BASELINE - 2}-${RHR_BASELINE} bpm)
-- Carico Fitness (CTL): ${ctl}, Fatica acuta (ATL): ${atl}
-${overtrainingAlert}
+- Carico Fitness (CTL): ${ctl}, Fatica acuta (ATL): ${atl}${overtrainingAlert}`;
+
+    if (inline) {
+      return {
+        text: `DATI DI RECUPERO APPENA SINCRONIZZATI (notte appena trascorsa):\n${dataBlock}`,
+        commit: async () => {
+          await claimRow("morning_briefings", { briefing_date: today, sleep_score: score, resting_hr: rhr, content: "[integrato nella conversazione]" });
+        }
+      };
+    }
+
+    const prompt = `L'orologio Huawei Watch GT 6 ha rilevato il risveglio di ${ATHLETE_FIRST}:
+${dataBlock}
 
 Genera il Morning Briefing del risveglio per ${ATHLETE_FIRST}:
 1. Valutazione sintetica del recupero notturno basata sulle ore effettive di sonno e sulla FC a riposo. Non dare punteggio zero se le ore di sonno sono normali (oltre 6 ore).
 2. Indicazione pratica per la giornata: focus su idratazione (target 4L), assunzione creatina e gestione dei carichi per oggi.
 3. Tono sobrio, diretto, amichevole ma senza entusiasmo finto. Massimo 6-8 righe. Zero asterischi (* o **) e zero tabelle.`;
 
-          if (!(await claimRow("morning_briefings", { briefing_date: today, sleep_score: score, resting_hr: rhr, content: "" }))) return;
-          const briefingText = await callGemini(`Sei il Coach Hyrox e Nutrizionista Sportivo personale di ${ATHLETE_NAME}.`, [{ text: prompt }]);
-          
-          await sendTelegram(chatId, `Buongiorno ${ATHLETE_FIRST}!\n\n${briefingText}`);
-          
-          await fetch(`${SUPABASE_URL}/rest/v1/morning_briefings?briefing_date=eq.${today}`, {
-            method: "PATCH",
-            headers: {
-              apikey: SUPABASE_SERVICE_ROLE_KEY,
-              Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ content: briefingText })
-          });
+    if (!(await claimRow("morning_briefings", { briefing_date: today, sleep_score: score, resting_hr: rhr, content: "" }))) return null;
+    const briefingText = await callGemini(`Sei il Coach Hyrox e Nutrizionista Sportivo personale di ${ATHLETE_NAME}.`, [{ text: prompt }]);
 
-          await recordChatMessage(chatId, "assistant", `[Morning Briefing Automatico]: ${briefingText}`);
-        }
-      }
-    }
+    await sendTelegram(chatId, `Buongiorno ${ATHLETE_FIRST}!\n\n${briefingText}`);
+
+    await fetch(`${SUPABASE_URL}/rest/v1/morning_briefings?briefing_date=eq.${today}`, {
+      method: "PATCH",
+      headers: {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ content: briefingText })
+    });
+
+    await recordChatMessage(chatId, "assistant", `[Morning Briefing Automatico]: ${briefingText}`);
   } catch (e) {
     console.error("Morning briefing error", e);
   }
+  return null;
 }
 
 async function checkAndSendProactiveNudge(chatId: number) {
@@ -722,6 +749,7 @@ async function checkAndSendProactiveNudge(chatId: number) {
     }
 
     if (!currentSlot) return;
+    if (await isConversationActive(chatId)) return; // non interrompere una conversazione in corso
 
     // Controlliamo se per questo specifico slot e data abbiamo già inviato il consiglio
     const checkRes = await fetch(`${SUPABASE_URL}/rest/v1/proactive_nudges?nudge_date=eq.${today}&slot_name=eq.${currentSlot}&select=id`, {
@@ -814,14 +842,14 @@ serve(async (req) => {
       return new Response("OK", { status: 200 });
     }
 
-    // Check automatico risveglio: invio Morning Briefing se disponibile
-    await checkAndSendMorningBriefing(chatId);
-
-    // Check automatico post-workout: rileva nuovi allenamenti e li unisce in un unico debriefing
-    await checkAndSendWorkoutSummary(chatId);
-
-    // Check automatico consigli proattivi giornalieri
-    await checkAndSendProactiveNudge(chatId);
+    // Dati nuovi (sonno, allenamento) non vengono mandati come messaggio a parte:
+    // entrano nella risposta come parte naturale della conversazione.
+    const freshList = [
+      await checkAndSendMorningBriefing(chatId, true),
+      await checkAndSendWorkoutSummary(chatId, true)
+    ].filter((f): f is NonNullable<Fresh> => f !== null);
+    const freshBlock = freshList.length === 0 ? "" : `\n\nNOVITA APPENA SINCRONIZZATE DALL'OROLOGIO (arrivate mentre parlate):\n${freshList.map((f) => f.text).join("\n\n")}\nCOME USARLE: NON salutare di nuovo, NON fare un messaggio separato o un titolo tipo "briefing". Inseriscile nel discorso come farebbe una persona a cui viene in mente una cosa a metà conversazione (es. "a proposito, stanotte hai dormito poco..."), collegandole a ciò che sta dicendo ${ATHLETE_FIRST}. Rispondi comunque alla sua domanda. Resta breve.\n`;
+    const commitFresh = async () => { for (const f of freshList) await f.commit(); };
 
     const lastTime = await getLastMessageTime(chatId);
     let shouldGreet = true;
@@ -890,12 +918,13 @@ LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
       const mime = msg.voice ? "audio/ogg" : (audioObj.mime_type || "audio/mp3");
 
       const parts = [
-        { text: `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\n${ATHLETE_FIRST} ti ha inviato una nota vocale. Ascolta e rispondi rimanendo perfettamente coerente con tutta la conversazione recente e passata, con tono sobrio e senza tabelle o asterischi.` },
+        { text: `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\n${ATHLETE_FIRST} ti ha inviato una nota vocale.${freshBlock} Ascolta e rispondi rimanendo perfettamente coerente con tutta la conversazione recente e passata, con tono sobrio e senza tabelle o asterischi.` },
         { inlineData: { mimeType: mime, data: base64Audio } }
       ];
 
       const reply = await callGemini(systemPrompt, parts);
       await sendTelegram(chatId, reply);
+      await commitFresh();
       await recordChatMessage(chatId, "user", "[Nota Vocale]");
       await recordChatMessage(chatId, "assistant", reply);
       return new Response("OK", { status: 200 });
@@ -921,7 +950,7 @@ LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
       const chatHistory = await getRecentChatHistory(chatId, 30, 60);
       const todayMacros = await getTodayMacroSummary();
 
-      const promptText = `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\n${todayMacros}\n\nFOTO INVIATA DA ${ATHLETE_NAME}. Didascalia: "${caption}".
+      const promptText = `DATI ATLETA:\n${mem}\n\nCRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE):\n${chatHistory}\n\n${todayMacros}${freshBlock}\n\nFOTO INVIATA DA ${ATHLETE_NAME}. Didascalia: "${caption}".
 
 COMPITO (Identifica subito la tipologia dell'immagine):
 
@@ -1015,6 +1044,7 @@ COMPITO (Identifica subito la tipologia dell'immagine):
       cleanReply = cleanReply.replace(/<!--STRENGTH:.*?-->/g, "").trim();
 
       await sendTelegram(chatId, cleanReply);
+      await commitFresh();
       await recordChatMessage(chatId, "user", `[Foto]: ${caption}`);
       await recordChatMessage(chatId, "assistant", cleanReply);
       return new Response("OK", { status: 200 });
@@ -1233,7 +1263,7 @@ ${mem}
 ${bia}
 ${intervals}
 ${todayMacros}
-${strengthHistory}
+${strengthHistory}${freshBlock}
 
 CRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE ESATTE DEI MESSAGGI):
 ${chatHistory}
@@ -1296,6 +1326,7 @@ ISTRUZIONI PER LA RISPOSTA:
       const reply = rawReply.replace(/<!--STRENGTH:.*?-->/g, "").trim();
 
       await sendTelegram(chatId, reply);
+      await commitFresh();
 
       // Se le risposte vocali sono attive, invia anche la nota vocale audio
       const voiceActive = await isVoiceEnabled();
