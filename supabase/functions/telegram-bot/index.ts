@@ -286,7 +286,7 @@ async function recordChatMessage(chatId: number, role: string, content: string) 
 
 async function getSupabaseMemory(): Promise<string> {
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?select=category,fact&order=importance.desc`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?select=category,fact,updated_at&order=importance.desc`, {
       headers: {
         apikey: SUPABASE_SERVICE_ROLE_KEY,
         Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
@@ -294,7 +294,18 @@ async function getSupabaseMemory(): Promise<string> {
     });
     if (res.ok) {
       const data = await res.json();
-      return data.map((d: any) => `- [${d.category.toUpperCase()}]: ${d.fact}`).join("\n");
+      // I sintomi segnalati (categoria 'infortuni') valgono solo per SYMPTOM_TTL_DAYS giorni: dopo si considerano risolti.
+      // Lo storico clinico (infortuni_storici) resta sempre. Le impostazioni interne non vanno nel prompt.
+      const SYMPTOM_TTL_DAYS = 14;
+      return data
+        .filter((d: any) => d.category !== "impostazioni")
+        .filter((d: any) => d.category !== "infortuni" || (Date.now() - new Date(d.updated_at).getTime()) < SYMPTOM_TTL_DAYS * 86400000)
+        .map((d: any) => {
+          const when = d.category === "infortuni"
+            ? `, segnalato il ${new Date(d.updated_at).toLocaleDateString("it-IT", { timeZone: TIMEZONE, day: "2-digit", month: "2-digit" })}`
+            : "";
+          return `- [${d.category.toUpperCase()}${when}]: ${d.fact}`;
+        }).join("\n");
     }
   } catch (e) {
     console.error("Memory fetch error", e);
@@ -723,6 +734,37 @@ Genera il Morning Briefing del risveglio per ${ATHLETE_FIRST}:
   return null;
 }
 
+// Domanda di controllo sulle condizioni, senza essere assillante:
+// - se c'è un sintomo segnalato negli ultimi 7 giorni (e non da meno di 12 ore): al massimo una volta ogni 48 ore
+// - se non c'è nessun sintomo: una domanda generica al massimo ogni 72 ore
+async function getCheckinPlan(): Promise<{ kind: "symptom" | "general" | null; symptom: string }> {
+  try {
+    const h = { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` };
+    let hoursSince = Infinity;
+    const lastRes = await fetch(`${SUPABASE_URL}/rest/v1/chat_messages?role=eq.assistant&content=ilike.*CHECKIN_CONDIZIONI*&order=created_at.desc&limit=1&select=created_at`, { headers: h });
+    if (lastRes.ok) {
+      const d = await lastRes.json();
+      if (d.length > 0) hoursSince = (Date.now() - new Date(d[0].created_at).getTime()) / 3600000;
+    }
+    const since = new Date(Date.now() - 7 * 86400000).toISOString();
+    const symRes = await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?category=eq.infortuni&updated_at=gte.${since}&order=updated_at.desc&limit=1&select=fact,updated_at`, { headers: h });
+    let symptom = "";
+    if (symRes.ok) {
+      const d = await symRes.json();
+      if (d.length > 0) {
+        const ageH = (Date.now() - new Date(d[0].updated_at).getTime()) / 3600000;
+        if (ageH < 12) return { kind: null, symptom: "" }; // appena riferito: non richiederlo subito
+        symptom = String(d[0].fact).replace(/^Segnalazione:\s*/i, "").slice(0, 200);
+      }
+    }
+    if (symptom) return hoursSince >= 48 ? { kind: "symptom", symptom } : { kind: null, symptom: "" };
+    return hoursSince >= 72 ? { kind: "general", symptom: "" } : { kind: null, symptom: "" };
+  } catch (e) {
+    console.error("Checkin plan error", e);
+    return { kind: null, symptom: "" };
+  }
+}
+
 async function checkAndSendProactiveNudge(chatId: number) {
   try {
     const zp = zonedParts();
@@ -736,13 +778,13 @@ async function checkAndSendProactiveNudge(chatId: number) {
 
     if (itHours === 10 && itMins >= 15 && itMins <= 55) {
       currentSlot = "mid_morning_mind_body";
-      slotTheme = "Metà mattina al PC (Mente, Visione e Fisiologia): affaticamento visivo da schermo (regola 20-20-20 per i muscoli oculari e luce naturale), micro-reset cognitivo per ricaricare l'attenzione profonda senza zuccheri, respirazione nasale ossigenante, postura delle spalle rilassate per evitare tensioni cervicali da tastiera/mouse.";
+      slotTheme = "Metà mattina alla scrivania: una micro-azione per occhi, postura o concentrazione.";
     } else if (itHours === 14 && itMins >= 15 && itMins <= 55) {
       currentSlot = "early_afternoon_energy";
-      slotTheme = "Primo pomeriggio alla scrivania (Biohacking della concentrazione & Ritmi Circadiani): gestione del calo di dopamina/adenosina pomeridiana, micro-esposizione alla luce, temperatura corporea e idratazione elettrolitica (non solo acqua ma equilibrio salino per la lucidità mentale nel lavoro).";
+      slotTheme = "Primo pomeriggio: energia e idratazione. Guarda acqua e proteine di oggi e dì cosa manca.";
     } else if (itHours === 16 && itMins >= 30 && itMins <= 59) {
       currentSlot = "pre_workout_transition";
-      slotTheme = "Transizione mentale da sedentario a persona attiva (ore 16:30-17:00): staccare il loop mentale dei problemi di lavoro/schermi, transizione del sistema nervoso verso la reattività, timing nutrizionale leggero ed energizzante senza appesantire la digestione.";
+      slotTheme = "Verso l'allenamento serale: cosa mangiare o bere adesso e come arrivare in forma, in base a recupero e carico.";
     } else if (itHours === 21 && itMins >= 0 && itMins <= 55) {
       currentSlot = "evening_sleep_architecture";
       slotTheme = "Serata, Benessere e Qualità della Vita (Architettura del Sonno & Disconnessione): spegnimento graduale dell'iperstimolazione sensoriale da monitor/TV, gestione della luce calda/soffusa, igiene dell'aria nella stanza, distacco mentale dalle incombenze quotidiane e relax somatico profondo.";
@@ -764,22 +806,32 @@ async function checkAndSendProactiveNudge(chatId: number) {
       if (data && data.length > 0) return; // Già inviato per oggi
     }
 
-    const nudgePrompt = `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno sedentario, si allena la sera, tiene alla sua salute fisica e mentale a 360 gradi).
-MOMENTO DELLA GIORNATA: ${slotTheme}
+    const isEvening = currentSlot === "evening_sleep_architecture";
+    const plan = isEvening ? { kind: null as null, symptom: "" } : await getCheckinPlan();
+    const [macroCtx, telemetryCtx] = isEvening ? ["", ""] : [await getTodayMacroSummary(), await getIntervalsRecent()];
 
-OBIETTIVO DEL CONSIGLIO:
-${ATHLETE_FIRST} ti ha chiesto espressamente: 'voglio consigli non solo sportivi, cose da applicare belle, creative ma non pazze, professionali e posate. Lavoro al pc tutto il giorno sedentario'.
-I tuoi consigli devono spaziare su TUTTI gli aspetti del benessere quotidiano:
-- Neuroscienze applicate & focus cognitivo (es. gestione della stanchezza visiva da schermo, reset attentivo, ritmi circadiani).
-- Ottimizzazione energetica e biohacking naturale (es. micro-respirazione per il sistema nervoso, temperatura, luce, idratazione cellulare).
-- Comfort posturale ed ergonomia invisibile (come non accumulare rigidità alla sedia senza dover fare per forza stretching sportivo).
-- Architettura del sonno e disconnessione serale dallo stress mentale lavorativo.
+    const checkinRule = plan.kind === "symptom"
+      ? `\nDOMANDA DI CONTROLLO: alla fine aggiungi UNA sola domanda breve e leggera per sapere come sta oggi riguardo a ciò che ha segnalato: "${plan.symptom}". Stile: "Com'è oggi il piede?". Una sola domanda, tono sereno, nessun allarmismo, non insistere.`
+      : plan.kind === "general"
+        ? `\nDOMANDA DI CONTROLLO: alla fine aggiungi UNA sola domanda breve e leggera sulle sue condizioni di oggi (energia, gambe o sonno). Stile: "Come arrivi oggi di energie, da 1 a 5?". Una sola domanda, nessun allarmismo.`
+        : "";
+
+    const nudgePrompt = isEvening
+      ? `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno sedentario, si allena la sera).
+MOMENTO DELLA GIORNATA: ${slotTheme}
+Dai 1 sola micro-azione concreta e applicabile subito in 60-90 secondi, per la qualità del sonno e la disconnessione serale.
+REGOLE: tono pacato e posato, 4-6 righe pulite, niente gergo da palestra, zero asterischi, zero elenchi puntati o tabelle.`
+      : `Sei il coach personale di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno, si allena la sera).
+MOMENTO: ${slotTheme}
+
+DATI REALI DI OGGI (usali per rendere il consiglio specifico, ignora ciò che non serve):
+${macroCtx}
+${telemetryCtx}
 
 REGOLE RIGIDE:
-1. NIENTE gergo da palestra, niente tabelle di workout, niente fuffa motivazionale da social.
-2. Dai 1 sola micro-azione concreta, elegante, intelligente e applicabile subito in 60-90 secondi.
-3. Tono: Pacato, intelligente, posato, raffinato, da scienziato/consulente personale di alto livello.
-4. Lunghezza: 4-6 righe pulite. Zero asterischi (* o **), zero elenchi puntati o tabelle.`;
+1. MASSIMO 2 frasi brevi (circa 30 parole in tutto). La prima frase è l'azione concreta da fare ADESSO, in 30-60 secondi. La seconda, solo se utile, dice perché in base ai dati reali (es. quanta acqua o proteine mancano, com'è il recupero).
+2. Nessuna teoria, nessun saluto lungo, nessun elenco, nessun gergo scientifico.
+3. Tono diretto e concreto. Zero asterischi, zero tabelle.${checkinRule}`;
 
     if (!(await claimRow("proactive_nudges", { nudge_date: today, slot_name: currentSlot, content: "" }))) return;
     const nudgeText = await callGemini(`Sei il Coach personale di ${ATHLETE_NAME}.`, [{ text: nudgePrompt }]);
@@ -796,7 +848,7 @@ REGOLE RIGIDE:
       body: JSON.stringify({ content: nudgeText })
     });
 
-    await recordChatMessage(chatId, "assistant", `[Consiglio Proattivo - ${currentSlot}]: ${nudgeText}`);
+    await recordChatMessage(chatId, "assistant", `[Consiglio Proattivo - ${currentSlot}${plan.kind ? " + CHECKIN_CONDIZIONI" : ""}]: ${nudgeText}`);
   } catch (e) {
     console.error("Proactive nudge error", e);
   }
@@ -881,6 +933,15 @@ REGOLE FONDAMENTALI DI COMPORTAMENTO:
    - Questi dati sono ESCLUSIVAMENTE vincoli interni di calcolo (es. se ti chiede carichi o esercizi adatta la scelta ai suoi vincoli clinici senza ripeterglieli ogni volta).
    - Non nominare mai il peso, 'la tua stazza' o interventi/infortuni passati a meno che non sia ${ATHLETE_FIRST} a dirti esplicitamente che ha dolore o a fare una domanda medica specifica.
    - Rispondi STRETTAMENTE E DIRETTAMENTE sul punto richiesto: se chiede delle metriche o dell'allenamento, commenta i numeri dell'allenamento (tempi, passo, battiti, zone cardio, calorie) senza filosofeggiare sul suo corpo.
+9. SICUREZZA MEDICA (PRIORITÀ SU TUTTE LE ALTRE REGOLE):
+   - Non sei un medico: non fare diagnosi e NON escludere mai fratture, lesioni o patologie (vietato dire che l'assenza di gonfiore, di lividi o altro "esclude" una frattura o una lesione).
+   - Se ${ATHLETE_FIRST} riferisce dolore o un sintomo con uno di questi segnali, la PRIMA cosa da dire è di farsi visitare da un medico o in pronto soccorso, in modo chiaro e senza minimizzare: zoppia o difficoltà ad appoggiare il peso o a camminare; impossibilità di tenere la scarpa o di muovere la zona; dolore osseo localizzato in un punto preciso; dolore che dura da oltre 48 ore o non migliora; dolore a riposo o di notte; formicolio, intorpidimento o perdita di forza; deformità o trauma evidente.
+   - Per dolore al petto, difficoltà a respirare, svenimento, vertigini forti, mal di testa improvviso e violento o confusione: dì di chiamare subito il 112.
+   - Dopo l'invito alla visita puoi dare solo misure prudenziali (scarico della zona, non forzare, niente allenamento sulla parte dolorante fino al controllo). Non rassicurare e non proporre protocolli di cura come se la diagnosi fosse certa.
+   - Se il dolore è lieve, muscolare e già in miglioramento, puoi dare consigli di gestione normali, ricordando di farlo controllare se peggiora o persiste.
+10. SINTOMI PASSATI (NON RIPROPORLI):
+   - Un sintomo o dolore (mal di testa, schiena, ginocchio, ecc.) che ${ATHLETE_FIRST} ha detto in passato e che è poi passato è RISOLTO: non nominarlo, non usarlo per spiegare la gara o l'allenamento di oggi e non ricordarglielo.
+   - Parlane solo se lo riporta lui nel messaggio attuale (o nelle ultime ore). Non attribuirgli sintomi che non ti ha detto di avere oggi: non dedurre un mal di testa, una crisi energetica o altro da conversazioni vecchie.
 
 LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
 1. ORTOPEDIA DELLO SPORT & BIOMECCANICA CLINICA:
@@ -1231,7 +1292,7 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
       }
 
       // Se l'atleta scrive che la schiena o il dolore è passato/guarito, aggiorniamo il database per non parlarne più
-      if (/schiena passat|non mi fa pi[uù] male|dolore passat|schiena a posto|sto bene con la schiena/i.test(userText)) {
+      if (/schiena passat|non mi fa pi[uù] male|dolore passat|mal di testa (è |e' )?passat|mi è passat|e' passat|è passat[oa] (il|la|lo)? ?(dolore|male|mal di testa|fastidio)|schiena a posto|sto bene con la schiena|non ho pi[uù] (dolore|male|mal di testa|fastidio)|sono guarit/i.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?category=eq.infortuni`, {
           method: "DELETE",
           headers: {
@@ -1239,7 +1300,7 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
             Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
           }
         });
-      } else if (/\b(male|dolore|infortunio|bloccato|strappo)\b/i.test(userText) && !/\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|infortunio)\b/i.test(userText)) {
+      } else if (/\b(mi fa(nno)? male|ho male|male (al|alla|allo|agli|alle|ai)|mal di|dolore|dolori|fastidio|infortunio|bloccato|strappo)\b/i.test(userText) && !/\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|fastidio|infortunio)\b/i.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory`, {
           method: "POST",
           headers: {
