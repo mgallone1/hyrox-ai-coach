@@ -734,6 +734,37 @@ Genera il Morning Briefing del risveglio per ${ATHLETE_FIRST}:
   return null;
 }
 
+// Domanda di controllo sulle condizioni, senza essere assillante:
+// - se c'è un sintomo segnalato negli ultimi 7 giorni (e non da meno di 12 ore): al massimo una volta ogni 48 ore
+// - se non c'è nessun sintomo: una domanda generica al massimo ogni 72 ore
+async function getCheckinPlan(): Promise<{ kind: "symptom" | "general" | null; symptom: string }> {
+  try {
+    const h = { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` };
+    let hoursSince = Infinity;
+    const lastRes = await fetch(`${SUPABASE_URL}/rest/v1/chat_messages?role=eq.assistant&content=ilike.*CHECKIN_CONDIZIONI*&order=created_at.desc&limit=1&select=created_at`, { headers: h });
+    if (lastRes.ok) {
+      const d = await lastRes.json();
+      if (d.length > 0) hoursSince = (Date.now() - new Date(d[0].created_at).getTime()) / 3600000;
+    }
+    const since = new Date(Date.now() - 7 * 86400000).toISOString();
+    const symRes = await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?category=eq.infortuni&updated_at=gte.${since}&order=updated_at.desc&limit=1&select=fact,updated_at`, { headers: h });
+    let symptom = "";
+    if (symRes.ok) {
+      const d = await symRes.json();
+      if (d.length > 0) {
+        const ageH = (Date.now() - new Date(d[0].updated_at).getTime()) / 3600000;
+        if (ageH < 12) return { kind: null, symptom: "" }; // appena riferito: non richiederlo subito
+        symptom = String(d[0].fact).replace(/^Segnalazione:\s*/i, "").slice(0, 200);
+      }
+    }
+    if (symptom) return hoursSince >= 48 ? { kind: "symptom", symptom } : { kind: null, symptom: "" };
+    return hoursSince >= 72 ? { kind: "general", symptom: "" } : { kind: null, symptom: "" };
+  } catch (e) {
+    console.error("Checkin plan error", e);
+    return { kind: null, symptom: "" };
+  }
+}
+
 async function checkAndSendProactiveNudge(chatId: number) {
   try {
     const zp = zonedParts();
@@ -747,13 +778,13 @@ async function checkAndSendProactiveNudge(chatId: number) {
 
     if (itHours === 10 && itMins >= 15 && itMins <= 55) {
       currentSlot = "mid_morning_mind_body";
-      slotTheme = "Metà mattina al PC (Mente, Visione e Fisiologia): affaticamento visivo da schermo (regola 20-20-20 per i muscoli oculari e luce naturale), micro-reset cognitivo per ricaricare l'attenzione profonda senza zuccheri, respirazione nasale ossigenante, postura delle spalle rilassate per evitare tensioni cervicali da tastiera/mouse.";
+      slotTheme = "Metà mattina alla scrivania: una micro-azione per occhi, postura o concentrazione.";
     } else if (itHours === 14 && itMins >= 15 && itMins <= 55) {
       currentSlot = "early_afternoon_energy";
-      slotTheme = "Primo pomeriggio alla scrivania (Biohacking della concentrazione & Ritmi Circadiani): gestione del calo di dopamina/adenosina pomeridiana, micro-esposizione alla luce, temperatura corporea e idratazione elettrolitica (non solo acqua ma equilibrio salino per la lucidità mentale nel lavoro).";
+      slotTheme = "Primo pomeriggio: energia e idratazione. Guarda acqua e proteine di oggi e dì cosa manca.";
     } else if (itHours === 16 && itMins >= 30 && itMins <= 59) {
       currentSlot = "pre_workout_transition";
-      slotTheme = "Transizione mentale da sedentario a persona attiva (ore 16:30-17:00): staccare il loop mentale dei problemi di lavoro/schermi, transizione del sistema nervoso verso la reattività, timing nutrizionale leggero ed energizzante senza appesantire la digestione.";
+      slotTheme = "Verso l'allenamento serale: cosa mangiare o bere adesso e come arrivare in forma, in base a recupero e carico.";
     } else if (itHours === 21 && itMins >= 0 && itMins <= 55) {
       currentSlot = "evening_sleep_architecture";
       slotTheme = "Serata, Benessere e Qualità della Vita (Architettura del Sonno & Disconnessione): spegnimento graduale dell'iperstimolazione sensoriale da monitor/TV, gestione della luce calda/soffusa, igiene dell'aria nella stanza, distacco mentale dalle incombenze quotidiane e relax somatico profondo.";
@@ -775,22 +806,32 @@ async function checkAndSendProactiveNudge(chatId: number) {
       if (data && data.length > 0) return; // Già inviato per oggi
     }
 
-    const nudgePrompt = `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno sedentario, si allena la sera, tiene alla sua salute fisica e mentale a 360 gradi).
-MOMENTO DELLA GIORNATA: ${slotTheme}
+    const isEvening = currentSlot === "evening_sleep_architecture";
+    const plan = isEvening ? { kind: null as null, symptom: "" } : await getCheckinPlan();
+    const [macroCtx, telemetryCtx] = isEvening ? ["", ""] : [await getTodayMacroSummary(), await getIntervalsRecent()];
 
-OBIETTIVO DEL CONSIGLIO:
-${ATHLETE_FIRST} ti ha chiesto espressamente: 'voglio consigli non solo sportivi, cose da applicare belle, creative ma non pazze, professionali e posate. Lavoro al pc tutto il giorno sedentario'.
-I tuoi consigli devono spaziare su TUTTI gli aspetti del benessere quotidiano:
-- Neuroscienze applicate & focus cognitivo (es. gestione della stanchezza visiva da schermo, reset attentivo, ritmi circadiani).
-- Ottimizzazione energetica e biohacking naturale (es. micro-respirazione per il sistema nervoso, temperatura, luce, idratazione cellulare).
-- Comfort posturale ed ergonomia invisibile (come non accumulare rigidità alla sedia senza dover fare per forza stretching sportivo).
-- Architettura del sonno e disconnessione serale dallo stress mentale lavorativo.
+    const checkinRule = plan.kind === "symptom"
+      ? `\nDOMANDA DI CONTROLLO: alla fine aggiungi UNA sola domanda breve e leggera per sapere come sta oggi riguardo a ciò che ha segnalato: "${plan.symptom}". Stile: "Com'è oggi il piede?". Una sola domanda, tono sereno, nessun allarmismo, non insistere.`
+      : plan.kind === "general"
+        ? `\nDOMANDA DI CONTROLLO: alla fine aggiungi UNA sola domanda breve e leggera sulle sue condizioni di oggi (energia, gambe o sonno). Stile: "Come arrivi oggi di energie, da 1 a 5?". Una sola domanda, nessun allarmismo.`
+        : "";
+
+    const nudgePrompt = isEvening
+      ? `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno sedentario, si allena la sera).
+MOMENTO DELLA GIORNATA: ${slotTheme}
+Dai 1 sola micro-azione concreta e applicabile subito in 60-90 secondi, per la qualità del sonno e la disconnessione serale.
+REGOLE: tono pacato e posato, 4-6 righe pulite, niente gergo da palestra, zero asterischi, zero elenchi puntati o tabelle.`
+      : `Sei il coach personale di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno, si allena la sera).
+MOMENTO: ${slotTheme}
+
+DATI REALI DI OGGI (usali per rendere il consiglio specifico, ignora ciò che non serve):
+${macroCtx}
+${telemetryCtx}
 
 REGOLE RIGIDE:
-1. NIENTE gergo da palestra, niente tabelle di workout, niente fuffa motivazionale da social.
-2. Dai 1 sola micro-azione concreta, elegante, intelligente e applicabile subito in 60-90 secondi.
-3. Tono: Pacato, intelligente, posato, raffinato, da scienziato/consulente personale di alto livello.
-4. Lunghezza: 4-6 righe pulite. Zero asterischi (* o **), zero elenchi puntati o tabelle.`;
+1. MASSIMO 2 frasi brevi (circa 30 parole in tutto). La prima frase è l'azione concreta da fare ADESSO, in 30-60 secondi. La seconda, solo se utile, dice perché in base ai dati reali (es. quanta acqua o proteine mancano, com'è il recupero).
+2. Nessuna teoria, nessun saluto lungo, nessun elenco, nessun gergo scientifico.
+3. Tono diretto e concreto. Zero asterischi, zero tabelle.${checkinRule}`;
 
     if (!(await claimRow("proactive_nudges", { nudge_date: today, slot_name: currentSlot, content: "" }))) return;
     const nudgeText = await callGemini(`Sei il Coach personale di ${ATHLETE_NAME}.`, [{ text: nudgePrompt }]);
@@ -807,7 +848,7 @@ REGOLE RIGIDE:
       body: JSON.stringify({ content: nudgeText })
     });
 
-    await recordChatMessage(chatId, "assistant", `[Consiglio Proattivo - ${currentSlot}]: ${nudgeText}`);
+    await recordChatMessage(chatId, "assistant", `[Consiglio Proattivo - ${currentSlot}${plan.kind ? " + CHECKIN_CONDIZIONI" : ""}]: ${nudgeText}`);
   } catch (e) {
     console.error("Proactive nudge error", e);
   }
