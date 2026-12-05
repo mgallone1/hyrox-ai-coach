@@ -286,7 +286,7 @@ async function recordChatMessage(chatId: number, role: string, content: string) 
 
 async function getSupabaseMemory(): Promise<string> {
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?select=category,fact&order=importance.desc`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?select=category,fact,updated_at&order=importance.desc`, {
       headers: {
         apikey: SUPABASE_SERVICE_ROLE_KEY,
         Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
@@ -294,7 +294,18 @@ async function getSupabaseMemory(): Promise<string> {
     });
     if (res.ok) {
       const data = await res.json();
-      return data.map((d: any) => `- [${d.category.toUpperCase()}]: ${d.fact}`).join("\n");
+      // I sintomi segnalati (categoria 'infortuni') valgono solo per SYMPTOM_TTL_DAYS giorni: dopo si considerano risolti.
+      // Lo storico clinico (infortuni_storici) resta sempre. Le impostazioni interne non vanno nel prompt.
+      const SYMPTOM_TTL_DAYS = 14;
+      return data
+        .filter((d: any) => d.category !== "impostazioni")
+        .filter((d: any) => d.category !== "infortuni" || (Date.now() - new Date(d.updated_at).getTime()) < SYMPTOM_TTL_DAYS * 86400000)
+        .map((d: any) => {
+          const when = d.category === "infortuni"
+            ? `, segnalato il ${new Date(d.updated_at).toLocaleDateString("it-IT", { timeZone: TIMEZONE, day: "2-digit", month: "2-digit" })}`
+            : "";
+          return `- [${d.category.toUpperCase()}${when}]: ${d.fact}`;
+        }).join("\n");
     }
   } catch (e) {
     console.error("Memory fetch error", e);
@@ -887,6 +898,9 @@ REGOLE FONDAMENTALI DI COMPORTAMENTO:
    - Per dolore al petto, difficoltà a respirare, svenimento, vertigini forti, mal di testa improvviso e violento o confusione: dì di chiamare subito il 112.
    - Dopo l'invito alla visita puoi dare solo misure prudenziali (scarico della zona, non forzare, niente allenamento sulla parte dolorante fino al controllo). Non rassicurare e non proporre protocolli di cura come se la diagnosi fosse certa.
    - Se il dolore è lieve, muscolare e già in miglioramento, puoi dare consigli di gestione normali, ricordando di farlo controllare se peggiora o persiste.
+10. SINTOMI PASSATI (NON RIPROPORLI):
+   - Un sintomo o dolore (mal di testa, schiena, ginocchio, ecc.) che ${ATHLETE_FIRST} ha detto in passato e che è poi passato è RISOLTO: non nominarlo, non usarlo per spiegare la gara o l'allenamento di oggi e non ricordarglielo.
+   - Parlane solo se lo riporta lui nel messaggio attuale (o nelle ultime ore). Non attribuirgli sintomi che non ti ha detto di avere oggi: non dedurre un mal di testa, una crisi energetica o altro da conversazioni vecchie.
 
 LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
 1. ORTOPEDIA DELLO SPORT & BIOMECCANICA CLINICA:
@@ -1237,7 +1251,7 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
       }
 
       // Se l'atleta scrive che la schiena o il dolore è passato/guarito, aggiorniamo il database per non parlarne più
-      if (/schiena passat|non mi fa pi[uù] male|dolore passat|schiena a posto|sto bene con la schiena/i.test(userText)) {
+      if (/schiena passat|non mi fa pi[uù] male|dolore passat|mal di testa (è |e' )?passat|mi è passat|e' passat|è passat[oa] (il|la|lo)? ?(dolore|male|mal di testa|fastidio)|schiena a posto|sto bene con la schiena|non ho pi[uù] (dolore|male|mal di testa|fastidio)|sono guarit/i.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?category=eq.infortuni`, {
           method: "DELETE",
           headers: {
@@ -1245,7 +1259,7 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
             Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
           }
         });
-      } else if (/\b(male|dolore|infortunio|bloccato|strappo)\b/i.test(userText) && !/\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|infortunio)\b/i.test(userText)) {
+      } else if (/\b(mi fa(nno)? male|ho male|male (al|alla|allo|agli|alle|ai)|mal di|dolore|dolori|fastidio|infortunio|bloccato|strappo)\b/i.test(userText) && !/\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|fastidio|infortunio)\b/i.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory`, {
           method: "POST",
           headers: {
