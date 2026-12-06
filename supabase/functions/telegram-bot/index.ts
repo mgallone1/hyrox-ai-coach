@@ -109,6 +109,48 @@ async function resolveModels(): Promise<string[]> {
   return auto.length > 0 ? auto.slice(0, 3) : GEMINI_PREFERRED;
 }
 
+// Prova reale dei modelli: invia una domanda di una riga a ciascun modello e riporta stato, tempo ed errori.
+// Serve a sapere quali modelli rispondono DAVVERO sul tuo account (non basta che siano elencati).
+async function testModels(requested?: string[]) {
+  const available = await getAvailableModels();
+  const skip = /(image|tts|live|audio|embedding|robotics|computer|transcribe|lyria|antigravity|deep-research|customtools|nano-banana|omni)/i;
+  const candidates = (requested && requested.length > 0
+    ? requested
+    : available.filter((n) => /^(gemini|gemma)/i.test(n) && !skip.test(n))
+  ).slice(0, 16);
+
+  const probe = async (model: string, budget: number | null) => {
+    const t0 = Date.now();
+    try {
+      const gc: any = { temperature: 0, maxOutputTokens: 512 + (budget || 0) };
+      if (budget !== null) gc.thinkingConfig = { thinkingBudget: budget };
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+        body: JSON.stringify({ contents: [{ parts: [{ text: "Rispondi solo con la parola: ok" }] }], generationConfig: gc }),
+        signal: AbortSignal.timeout(20000)
+      });
+      const ms = Date.now() - t0;
+      if (res.ok) {
+        const d = await res.json();
+        const text = (d.candidates?.[0]?.content?.parts || [])
+          .filter((p: any) => !p.thought && typeof p.text === "string").map((p: any) => p.text).join("").trim();
+        return { ok: text.length > 0, status: 200, ms, sample: text.slice(0, 20) };
+      }
+      const error = (await res.text()).replace(/\s+/g, " ").slice(0, 160);
+      return { ok: false, status: res.status, ms, error };
+    } catch (e) {
+      return { ok: false, status: 0, ms: Date.now() - t0, error: String(e).slice(0, 120) };
+    }
+  };
+
+  return await Promise.all(candidates.map(async (model) => {
+    const plain = await probe(model, null);          // senza configurazione di ragionamento
+    const thinking = plain.ok ? await probe(model, 512) : null; // con budget di ragionamento
+    return { model, plain, thinking };
+  }));
+}
+
 function cleanFormatting(t: string): string {
   if (!t) return "";
   return t.replaceAll("**", "").replaceAll("*", "").trim();
@@ -1073,6 +1115,15 @@ serve(async (req) => {
       return new Response(JSON.stringify({ preferred: GEMINI_PREFERRED, resolved, available }), {
         status: 200, headers: { "Content-Type": "application/json" }
       });
+    }
+
+    // Prova reale dei modelli (stesso secret del cron); opzionale: {"source":"test_models","models":["nome1","nome2"]}
+    if (update && update.source === "test_models") {
+      if (!CRON_SECRET || cronHeader !== CRON_SECRET) {
+        return new Response("FORBIDDEN", { status: 403 });
+      }
+      const results = await testModels(Array.isArray(update.models) ? update.models.map(String) : undefined);
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
 
     // Trigger autonomo programmato da cron di Supabase (ogni 15 minuti)
