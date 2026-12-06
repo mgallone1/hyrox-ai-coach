@@ -64,11 +64,50 @@ const PAIN_RE = /\b(mi fa(nno)? male|ho male|male (al|alla|allo|agli|alle|ai)|ma
 const PAIN_NEG_RE = /\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|fastidio|infortunio)\b/i;
 const RECOVERED_RE = /schiena passat|non mi fa pi[u\u00f9] male|dolore passat|mal di testa (\u00e8 |e' )?passat|mi \u00e8 passat|e' passat|\u00e8 passat[oa] (il|la|lo)? ?(dolore|male|mal di testa|fastidio)|schiena a posto|sto bene con la schiena|non ho pi[u\u00f9] (dolore|male|mal di testa|fastidio)|sono guarit/i;
 
-const GEMINI_MODELS = [
-  "gemini-3-flash-preview",
-  "gemini-3.1-flash-lite",
-  "gemini-3.8-flash"
-];
+// Modelli preferiti in ordine; si possono cambiare senza redeploy con il secret GEMINI_MODELS (nomi separati da virgola).
+// Prima di ogni uso vengono filtrati con l'elenco reale dei modelli del tuo account (models.list).
+const GEMINI_PREFERRED = (Deno.env.get("GEMINI_MODELS") || "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.8-flash")
+  .split(",").map((x) => x.trim()).filter(Boolean);
+
+let modelCache: { at: number; names: string[] } | null = null;
+
+async function getAvailableModels(): Promise<string[]> {
+  if (modelCache && Date.now() - modelCache.at < 6 * 3600 * 1000) return modelCache.names;
+  try {
+    const names: string[] = [];
+    let pageToken = "";
+    for (let i = 0; i < 5; i++) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100${pageToken ? `&pageToken=${pageToken}` : ""}`;
+      const res = await fetch(url, { headers: { "x-goog-api-key": GEMINI_API_KEY } });
+      if (!res.ok) { console.error("ListModels returned", res.status); break; }
+      const data = await res.json();
+      for (const m of data.models || []) {
+        if ((m.supportedGenerationMethods || []).includes("generateContent")) {
+          names.push(String(m.name).replace(/^models\//, ""));
+        }
+      }
+      pageToken = data.nextPageToken || "";
+      if (!pageToken) break;
+    }
+    if (names.length > 0) modelCache = { at: Date.now(), names };
+    return names;
+  } catch (e) {
+    console.error("ListModels error", e);
+    return [];
+  }
+}
+
+// I modelli preferiti che esistono davvero; se nessuno esiste, i Flash più recenti disponibili; se l'elenco non è raggiungibile, i preferiti così come sono.
+async function resolveModels(): Promise<string[]> {
+  const available = await getAvailableModels();
+  if (available.length === 0) return GEMINI_PREFERRED;
+  const ok = GEMINI_PREFERRED.filter((m) => available.includes(m));
+  if (ok.length > 0) return ok;
+  const auto = available
+    .filter((n) => /flash/i.test(n) && !/(image|tts|live|audio|embedding|robotics|computer|learnlm)/i.test(n))
+    .sort().reverse();
+  return auto.length > 0 ? auto.slice(0, 3) : GEMINI_PREFERRED;
+}
 
 function cleanFormatting(t: string): string {
   if (!t) return "";
@@ -513,34 +552,47 @@ async function getTodayMacroSummary(): Promise<string> {
   return "Nessun pasto ancora registrato oggi.";
 }
 
-async function callGemini(systemPrompt: string, parts: any[]): Promise<string> {
-  for (const m of GEMINI_MODELS) {
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ parts: parts }],
-          generationConfig: {
-            temperature: 0.3,
-            maxOutputTokens: 3000,
-            thinkingConfig: { thinkingBudget: 0 }
+// thinking: budget di ragionamento in token (0 = risposta veloce senza ragionare).
+// Se un modello rifiuta la configurazione (HTTP 400) si riprova senza thinkingConfig, poi si passa al modello successivo.
+async function callGemini(systemPrompt: string, parts: any[], thinking = 0): Promise<string> {
+  const models = await resolveModels();
+  const attempts: (number | null)[] = [thinking > 0 ? thinking : 0, null];
+  for (const m of models) {
+    for (const budget of attempts) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
+        const generationConfig: any = {
+          temperature: 0.3,
+          maxOutputTokens: 3000 + (budget && budget > 0 ? budget : 0)
+        };
+        if (budget !== null) generationConfig.thinkingConfig = { thinkingBudget: budget };
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ parts: parts }],
+            generationConfig
+          })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const text = (data.candidates?.[0]?.content?.parts || [])
+            .filter((p: any) => !p.thought && typeof p.text === "string")
+            .map((p: any) => p.text)
+            .join("");
+          if (text && text.trim().length > 0) {
+            return cleanFormatting(text);
           }
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text && text.trim().length > 0) {
-          return cleanFormatting(text);
+          break; // risposta vuota: prossimo modello
         }
-      } else {
-        console.error(`Gemini model ${m} returned`, res.status, await res.text());
+        const errText = await res.text();
+        console.error(`Gemini model ${m} (thinking=${budget}) returned`, res.status, errText);
+        if (res.status !== 400) break; // errore non di configurazione: prossimo modello
+      } catch (e) {
+        console.error(`Gemini model ${m} failed`, e);
+        break;
       }
-    } catch (e) {
-      console.error(`Gemini model ${m} failed`, e);
     }
   }
   return "C'è stato un rallentamento momentaneo, riprova tra 3 secondi!";
@@ -648,7 +700,7 @@ Compito da Coach e Nutrizionista Sportivo:
    - De-compressione lombare e scarico articolare post-allenamento.
 4. Tono sobrio, diretto, incisivo. Zero asterischi (* o **), zero tabelle ASCII. Massimo 8-10 righe.`;
 
-    const summaryText = await callGemini(buildSystemPrompt("Nessun saluto: vai dritto al debriefing."), [{ text: summaryPrompt }]);
+    const summaryText = await callGemini(buildSystemPrompt("Nessun saluto: vai dritto al debriefing."), [{ text: summaryPrompt }], 1024);
     await sendTelegram(chatId, `Debriefing Post-Allenamento:\n\n${summaryText}`);
     await recordChatMessage(chatId, "assistant", `[Debriefing Post-Allenamento Combinato]: ${summaryText}`);
   } catch (e) {
@@ -725,7 +777,7 @@ Genera il Morning Briefing del risveglio per ${ATHLETE_FIRST}:
 3. Idratazione (target 4L) e creatina solo se coerenti. Tono sobrio e diretto, massimo 6-8 righe. Zero asterischi (* o **) e zero tabelle.`;
 
     if (!(await claimRow("morning_briefings", { briefing_date: today, sleep_score: score, resting_hr: rhr, content: "" }))) return null;
-    const briefingText = await callGemini(buildSystemPrompt("Inizia con un solo breve buongiorno, poi vai al punto."), [{ text: prompt }]);
+    const briefingText = await callGemini(buildSystemPrompt("Inizia con un solo breve buongiorno, poi vai al punto."), [{ text: prompt }], 1024);
 
     await sendTelegram(chatId, briefingText);
 
@@ -930,7 +982,7 @@ REGOLE RIGIDE:
 3. Tono diretto e concreto. Zero asterischi, zero tabelle.${checkinRule}`;
 
     if (!(await claimRow("proactive_nudges", { nudge_date: today, slot_name: currentSlot, content: "" }))) return;
-    const nudgeText = await callGemini(buildSystemPrompt("Nessun saluto lungo: vai dritto al consiglio."), [{ text: nudgePrompt }]);
+    const nudgeText = await callGemini(buildSystemPrompt("Nessun saluto lungo: vai dritto al consiglio."), [{ text: nudgePrompt }], isEvening ? 0 : 512);
 
     await sendTelegram(chatId, nudgeText);
 
@@ -1010,6 +1062,18 @@ serve(async (req) => {
 
   try {
     const update = await req.json();
+
+    // Diagnosi modelli Gemini (stesso secret del cron): mostra quali modelli esistono davvero sul tuo account
+    if (update && update.source === "list_models") {
+      if (!CRON_SECRET || cronHeader !== CRON_SECRET) {
+        return new Response("FORBIDDEN", { status: 403 });
+      }
+      const available = await getAvailableModels();
+      const resolved = await resolveModels();
+      return new Response(JSON.stringify({ preferred: GEMINI_PREFERRED, resolved, available }), {
+        status: 200, headers: { "Content-Type": "application/json" }
+      });
+    }
 
     // Trigger autonomo programmato da cron di Supabase (ogni 15 minuti)
     if (update && update.source === "cron_check") {
@@ -1147,7 +1211,7 @@ COMPITO (Identifica subito la tipologia dell'immagine):
         { inlineData: { mimeType: "image/jpeg", data: base64Data } }
       ];
 
-      const rawReply = await callGemini(systemPrompt, parts);
+      const rawReply = await callGemini(systemPrompt, parts, 1024);
 
       // Estrazione del blocco MEAL se presente per salvarlo nel database Supabase
       const mealMatch = rawReply.match(/<!--MEAL:(\{.*?\})-->/);
@@ -1253,7 +1317,7 @@ Compito:
             { inlineData: { mimeType: "application/pdf", data: base64Pdf } }
           ];
 
-          const rawBiaReply = await callGemini(systemPrompt, parts);
+          const rawBiaReply = await callGemini(systemPrompt, parts, 1024);
 
           const biaMatch = rawBiaReply.match(/<!--BIA:(\{.*?\})-->/);
           if (biaMatch) {
@@ -1352,7 +1416,7 @@ Esegui una simulazione cronometrica realistica per la gara Hyrox (obiettivo: ${A
 2. Stima le 8 stazioni funzionali (SkiErg, Sled Push, Sled Pull, Burpee Broad Jumps, Row, Farmers Carry, Sandbag Lunges, Wall Balls) e la Roxzone (transizioni ~60s ciascuna).
 3. Somma il tempo totale stimato e indica chiaramente dove si guadagnano o perdono secondi rispetto a 1h 20m.
 Stile diretto, pragmatico, zero asterischi (* o **) e zero tabelle ASCII.`;
-        const simReply = await callGemini(buildSystemPrompt("Nessun saluto: vai al punto."), [{ text: simPrompt }]);
+        const simReply = await callGemini(buildSystemPrompt("Nessun saluto: vai al punto."), [{ text: simPrompt }], 1024);
         await sendTelegram(chatId, simReply);
         await recordChatMessage(chatId, "user", "/simulazione");
         await recordChatMessage(chatId, "assistant", simReply);
@@ -1370,7 +1434,7 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
 1. Adatta intensità e volume in base a sonno, FC a riposo, TSB e indice ACWR attuali (se TSB < 0 o ACWR > 1.3 privilegia Z2/tecnica; se TSB >= 0 spingi su ritmo gara o sovraccarico progressivo).
 2. Specifica blocchi, durata/ripetizioni e zone cardio target.
 3. Se c'è un dolore o fastidio non risolto, oppure una gara o sessione impegnativa nelle ultime 72 ore, NON proporre intensità: proponi riposo o recupero attivo leggero e, per il dolore, ricorda di farlo controllare. Non citare peso, stazza o infortuni passati e risolti. Zero asterischi (* o **) e zero tabelle ASCII.`;
-        const woReply = await callGemini(buildSystemPrompt("Nessun saluto: vai al punto."), [{ text: woPrompt }]);
+        const woReply = await callGemini(buildSystemPrompt("Nessun saluto: vai al punto."), [{ text: woPrompt }], 1024);
         await sendTelegram(chatId, woReply);
         await recordChatMessage(chatId, "user", "/workout");
         await recordChatMessage(chatId, "assistant", woReply);
@@ -1458,7 +1522,8 @@ ISTRUZIONI PER LA RISPOSTA:
 7. Zero asterischi e zero tabelle.`;
 
       const parts = [{ text: promptText }];
-      const rawReply = await callGemini(systemPrompt, parts);
+      // Se ci sono dolori o carichi recenti la risposta conta di più: gli lasciamo ragionare
+      const rawReply = await callGemini(systemPrompt, parts, (recentPain || recentHard) ? 1024 : 0);
 
       // Estrazione del blocco STRENGTH se presente per salvarlo nel database Supabase
       const strengthMatch = rawReply.match(/<!--STRENGTH:(\[.*?\])-->/);
