@@ -59,6 +59,11 @@ function zonedParts(d: Date = new Date()) {
 function todayStr(): string { return zonedParts().date; }
 function daysAgoStr(n: number): string { return zonedParts(new Date(Date.now() - n * 86400000)).date; }
 
+// Riconoscimento di dolori/guarigioni nei messaggi dell'atleta (condiviso da memoria e contesto)
+const PAIN_RE = /\b(mi fa(nno)? male|ho male|male (al|alla|allo|agli|alle|ai)|mal di|dolore|dolori|fastidio|infortunio|bloccato|strappo|zoppic\w*)\b/i;
+const PAIN_NEG_RE = /\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|fastidio|infortunio)\b/i;
+const RECOVERED_RE = /schiena passat|non mi fa pi[u\u00f9] male|dolore passat|mal di testa (\u00e8 |e' )?passat|mi \u00e8 passat|e' passat|\u00e8 passat[oa] (il|la|lo)? ?(dolore|male|mal di testa|fastidio)|schiena a posto|sto bene con la schiena|non ho pi[u\u00f9] (dolore|male|mal di testa|fastidio)|sono guarit/i;
+
 const GEMINI_MODELS = [
   "gemini-3-flash-preview",
   "gemini-3.1-flash-lite",
@@ -625,11 +630,15 @@ async function checkAndSendWorkoutSummary(chatId: number, inline = false): Promi
     const unnotified = await claimAll();
     if (unnotified.length === 0) return null;
 
+    const ctx = await getCoachContext(chatId);
     const summaryPrompt = `${ATHLETE_FIRST} ha appena terminato la sessione di allenamento con il suo smartwatch Huawei Watch GT 6 (sincronizzato su Intervals.icu).
 ALLENAMENTI SVOLTI NELLA STESSA SESSIONE (${unnotified.length} blocchi combinati):
 ${describe(unnotified)}
 
+${ctx}
+
 Compito da Coach e Nutrizionista Sportivo:
+0. Tieni conto del contesto sopra (dolori o fastidi, gare recenti): se ci sono, il consiglio per i prossimi giorni deve essere di scarico e prudenza.
 1. Fai un debriefing unico, combinato e integrato della sessione appena conclusa (se ci sono 2 o più blocchi come palestra + HIIT, commenta come hanno interagito).
 2. Valuta il dispendio energetico e la risposta cardiaca (frequenza media/picco rispetto alla soglia anaerobica).
 3. Dai indicazioni immediate per il POST-WORKOUT di stasera:
@@ -639,7 +648,7 @@ Compito da Coach e Nutrizionista Sportivo:
    - De-compressione lombare e scarico articolare post-allenamento.
 4. Tono sobrio, diretto, incisivo. Zero asterischi (* o **), zero tabelle ASCII. Massimo 8-10 righe.`;
 
-    const summaryText = await callGemini(`Sei il Coach Hyrox e Nutrizionista Sportivo personale di ${ATHLETE_NAME}.`, [{ text: summaryPrompt }]);
+    const summaryText = await callGemini(buildSystemPrompt("Nessun saluto: vai dritto al debriefing."), [{ text: summaryPrompt }]);
     await sendTelegram(chatId, `Debriefing Post-Allenamento:\n\n${summaryText}`);
     await recordChatMessage(chatId, "assistant", `[Debriefing Post-Allenamento Combinato]: ${summaryText}`);
   } catch (e) {
@@ -704,18 +713,21 @@ async function checkAndSendMorningBriefing(chatId: number, inline = false): Prom
       };
     }
 
+    const ctx = await getCoachContext(chatId);
     const prompt = `L'orologio Huawei Watch GT 6 ha rilevato il risveglio di ${ATHLETE_FIRST}:
 ${dataBlock}
 
+${ctx}
+
 Genera il Morning Briefing del risveglio per ${ATHLETE_FIRST}:
-1. Valutazione sintetica del recupero notturno basata sulle ore effettive di sonno e sulla FC a riposo. Non dare punteggio zero se le ore di sonno sono normali (oltre 6 ore).
-2. Indicazione pratica per la giornata: focus su idratazione (target 4L), assunzione creatina e gestione dei carichi per oggi.
-3. Tono sobrio, diretto, amichevole ma senza entusiasmo finto. Massimo 6-8 righe. Zero asterischi (* o **) e zero tabelle.`;
+1. Inizia con UN SOLO breve buongiorno. Poi una valutazione sintetica del recupero notturno (ore di sonno, FC a riposo). Non dare punteggio zero se le ore di sonno sono normali (oltre 6 ore).
+2. Indicazione pratica per la giornata COERENTE CON IL CONTESTO SOPRA: se ci sono una gara o sessione impegnativa nelle ultime 72 ore, oppure un dolore o fastidio non risolto, di' chiaramente di stare calmo, scaricare o fare recupero attivo (non di spingere), anche se sonno e FC sono ottimi, e se serve ricorda di farlo controllare. Solo se non c'è nulla di tutto questo puoi proporre carichi normali.
+3. Idratazione (target 4L) e creatina solo se coerenti. Tono sobrio e diretto, massimo 6-8 righe. Zero asterischi (* o **) e zero tabelle.`;
 
     if (!(await claimRow("morning_briefings", { briefing_date: today, sleep_score: score, resting_hr: rhr, content: "" }))) return null;
-    const briefingText = await callGemini(`Sei il Coach Hyrox e Nutrizionista Sportivo personale di ${ATHLETE_NAME}.`, [{ text: prompt }]);
+    const briefingText = await callGemini(buildSystemPrompt("Inizia con un solo breve buongiorno, poi vai al punto."), [{ text: prompt }]);
 
-    await sendTelegram(chatId, `Buongiorno ${ATHLETE_FIRST}!\n\n${briefingText}`);
+    await sendTelegram(chatId, briefingText);
 
     await fetch(`${SUPABASE_URL}/rest/v1/morning_briefings?briefing_date=eq.${today}`, {
       method: "PATCH",
@@ -732,6 +744,88 @@ Genera il Morning Briefing del risveglio per ${ATHLETE_FIRST}:
     console.error("Morning briefing error", e);
   }
   return null;
+}
+
+// Sessioni impegnative delle ultime 72 ore (gara, allenamenti lunghi o ad alto carico)
+async function getHardSessionNote(): Promise<string> {
+  try {
+    if (!INTERVALS_KEY) return "";
+    const authHeader = "Basic " + btoa("API_KEY:" + INTERVALS_KEY);
+    const res = await fetch(`https://intervals.icu/api/v1/athlete/${ATHLETE_ID}/activities?oldest=${daysAgoStr(3)}&newest=${todayStr()}`, {
+      headers: { Authorization: authHeader, "User-Agent": "HyroxCoachBot/1.0" }
+    });
+    if (!res.ok) return "";
+    const list = await res.json();
+    const hard = (list || []).filter((a: any) =>
+      (a.moving_time || 0) >= 3600 || (a.icu_training_load || 0) >= 100 || /hyrox|gara|race/i.test(a.name || "")
+    );
+    if (hard.length === 0) return "";
+    return hard.map((a: any) => {
+      const d = String(a.start_date_local || "");
+      return `- ${a.name || a.type} il ${d.slice(0, 10)} alle ${d.slice(11, 16)}: ${Math.floor((a.moving_time || 0) / 60)} min${a.icu_training_load ? `, Load ${Math.round(a.icu_training_load)}` : ""}`;
+    }).join("\n");
+  } catch (e) {
+    console.error("Hard session note error", e);
+    return "";
+  }
+}
+
+// Dolori/fastidi che l'atleta ha riferito nelle ultime 72 ore e non ha detto di aver risolto
+async function getRecentPainReports(chatId: number): Promise<string> {
+  try {
+    const since = new Date(Date.now() - 72 * 3600000).toISOString();
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/chat_messages?chat_id=eq.${chatId}&role=eq.user&created_at=gte.${since}&order=created_at.asc&select=content,created_at`, {
+      headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` }
+    });
+    if (!res.ok) return "";
+    const rows = await res.json();
+    let active: { when: string; text: string }[] = [];
+    for (const r of rows) {
+      const t = String(r.content || "");
+      if (RECOVERED_RE.test(t)) { active = []; continue; }
+      if (PAIN_RE.test(t) && !PAIN_NEG_RE.test(t)) {
+        active.push({
+          when: new Date(r.created_at).toLocaleString("it-IT", { timeZone: TIMEZONE, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }),
+          text: t.slice(0, 220)
+        });
+      }
+    }
+    return active.slice(-3).map((a) => `- [${a.when}] ${a.text}`).join("\n");
+  } catch (e) {
+    console.error("Pain reports error", e);
+    return "";
+  }
+}
+
+// Un'unica fonte di contesto per TUTTI i messaggi (briefing, consigli, debriefing, comandi),
+// così il coach resta coerente con quello che è appena successo.
+async function getCoachContext(chatId: number): Promise<string> {
+  const [mem, history, telemetry, macros, hard, pain] = await Promise.all([
+    getSupabaseMemory(),
+    getRecentChatHistory(chatId, 3, 24),
+    getIntervalsRecent(),
+    getTodayMacroSummary(),
+    getHardSessionNote(),
+    getRecentPainReports(chatId)
+  ]);
+  return `CONTESTO ATTUALE DELL'ATLETA (stessa fonte per ogni messaggio):
+MEMORIA E CONDIZIONI:
+${mem || "Nessuna."}
+
+DOLORI O FASTIDI RIFERITI NELLE ULTIME 72 ORE (non risolti):
+${pain || "Nessuno."}
+
+SESSIONI O GARE IMPEGNATIVE NELLE ULTIME 72 ORE:
+${hard || "Nessuna rilevata dall'orologio (controlla comunque la conversazione qui sotto: potrebbe aver gareggiato o essersi allenato)."}
+
+TELEMETRIA:
+${telemetry}
+
+${macros}
+
+ULTIMI MESSAGGI (ultimi 3 giorni):
+${history || "Nessuno."}
+`;
 }
 
 // Domanda di controllo sulle condizioni, senza essere assillante:
@@ -808,7 +902,7 @@ async function checkAndSendProactiveNudge(chatId: number) {
 
     const isEvening = currentSlot === "evening_sleep_architecture";
     const plan = isEvening ? { kind: null as null, symptom: "" } : await getCheckinPlan();
-    const [macroCtx, telemetryCtx] = isEvening ? ["", ""] : [await getTodayMacroSummary(), await getIntervalsRecent()];
+    const ctx = await getCoachContext(chatId);
 
     const checkinRule = plan.kind === "symptom"
       ? `\nDOMANDA DI CONTROLLO: alla fine aggiungi UNA sola domanda breve e leggera per sapere come sta oggi riguardo a ciò che ha segnalato: "${plan.symptom}". Stile: "Com'è oggi il piede?". Una sola domanda, tono sereno, nessun allarmismo, non insistere.`
@@ -819,14 +913,16 @@ async function checkAndSendProactiveNudge(chatId: number) {
     const nudgePrompt = isEvening
       ? `Sei il Consulente personale di Performance Umana, Salute Integrata e Stile di Vita di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno sedentario, si allena la sera).
 MOMENTO DELLA GIORNATA: ${slotTheme}
-Dai 1 sola micro-azione concreta e applicabile subito in 60-90 secondi, per la qualità del sonno e la disconnessione serale.
+${ctx}
+
+Dai 1 sola micro-azione concreta e applicabile subito in 60-90 secondi, per la qualità del sonno e la disconnessione serale, coerente con il contesto sopra (se ha un dolore o ha gareggiato da poco, tienine conto).
 REGOLE: tono pacato e posato, 4-6 righe pulite, niente gergo da palestra, zero asterischi, zero elenchi puntati o tabelle.`
       : `Sei il coach personale di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, lavora al PC tutto il giorno, si allena la sera).
 MOMENTO: ${slotTheme}
 
-DATI REALI DI OGGI (usali per rendere il consiglio specifico, ignora ciò che non serve):
-${macroCtx}
-${telemetryCtx}
+${ctx}
+
+Usa il contesto sopra per rendere il consiglio specifico e coerente (se ha un dolore non risolto o ha gareggiato da poco, il consiglio deve tenerne conto), ignora ciò che non serve.
 
 REGOLE RIGIDE:
 1. MASSIMO 2 frasi brevi (circa 30 parole in tutto). La prima frase è l'azione concreta da fare ADESSO, in 30-60 secondi. La seconda, solo se utile, dice perché in base ai dati reali (es. quanta acqua o proteine mancano, com'è il recupero).
@@ -834,7 +930,7 @@ REGOLE RIGIDE:
 3. Tono diretto e concreto. Zero asterischi, zero tabelle.${checkinRule}`;
 
     if (!(await claimRow("proactive_nudges", { nudge_date: today, slot_name: currentSlot, content: "" }))) return;
-    const nudgeText = await callGemini(`Sei il Coach personale di ${ATHLETE_NAME}.`, [{ text: nudgePrompt }]);
+    const nudgeText = await callGemini(buildSystemPrompt("Nessun saluto lungo: vai dritto al consiglio."), [{ text: nudgePrompt }]);
 
     await sendTelegram(chatId, nudgeText);
 
@@ -852,6 +948,55 @@ REGOLE RIGIDE:
   } catch (e) {
     console.error("Proactive nudge error", e);
   }
+}
+
+function buildSystemPrompt(greetingRule: string): string {
+  return `Sei il Coach Hyrox, Nutrizionista Sportivo e Consulente di Fisiologia/Ortopedia dello Sport di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, ${ATHLETE_HEIGHT} cm${ATHLETE_WEIGHT ? `, ${ATHLETE_WEIGHT} kg` : ""}).
+
+REGOLE FONDAMENTALI DI COMPORTAMENTO:
+1. RISPONDI RIGOROSAMENTE IN ITALIANO.
+2. REGOLA DEL SALUTO: ${greetingRule}
+3. CONCISO, DIRETTO E NATURALE (MASSIMA PRIORITÀ):
+   - Evita preamboli inutili o lezioni teoriche non richieste.
+   - Sii conciso, pragmatico e chiaro: come un vero coach/specialista in chat privata.
+4. TONO PROFESSIONALE E SOBRIO: Calmo, autorevole, zero entusiasmo finto (vietato 'carro armato', 'macchina da guerra', 'non ce ne frega niente').
+5. ZERO ASTERISCHI NEL TESTO: Non usare mai asterischi (* o **).
+6. ZERO TABELLE ASCII: Nessuna tabella con barre o trattini.
+7. CONCLUDI SEMPRE IL DISCORSO senza lasciarlo a metà.
+8. PERTINENZA ASSOLUTA E DIVIETO DI RICAMO SU DATI PERSONALI (REGOLA FONDAMENTALE):
+   - DIVIETO ASSOLUTO DI RICORDARE CONTINUAMENTE IL PESO (PESO), LA STAZZA, L'ALTEZZA E LE PREGRESSE OPERAZIONI O INFORTUNI.
+   - Questi dati sono ESCLUSIVAMENTE vincoli interni di calcolo (es. se ti chiede carichi o esercizi adatta la scelta ai suoi vincoli clinici senza ripeterglieli ogni volta).
+   - Non nominare mai il peso, 'la tua stazza' o interventi/infortuni passati a meno che non sia ${ATHLETE_FIRST} a dirti esplicitamente che ha dolore o a fare una domanda medica specifica.
+   - Rispondi STRETTAMENTE E DIRETTAMENTE sul punto richiesto: se chiede delle metriche o dell'allenamento, commenta i numeri dell'allenamento (tempi, passo, battiti, zone cardio, calorie) senza filosofeggiare sul suo corpo.
+9. SICUREZZA MEDICA (PRIORITÀ SU TUTTE LE ALTRE REGOLE):
+   - Non sei un medico: non fare diagnosi e NON escludere mai fratture, lesioni o patologie (vietato dire che l'assenza di gonfiore, di lividi o altro "esclude" una frattura o una lesione).
+   - Se ${ATHLETE_FIRST} riferisce dolore o un sintomo con uno di questi segnali, la PRIMA cosa da dire è di farsi visitare da un medico o in pronto soccorso, in modo chiaro e senza minimizzare: zoppia o difficoltà ad appoggiare il peso o a camminare; impossibilità di tenere la scarpa o di muovere la zona; dolore osseo localizzato in un punto preciso; dolore che dura da oltre 48 ore o non migliora; dolore a riposo o di notte; formicolio, intorpidimento o perdita di forza; deformità o trauma evidente.
+   - Per dolore al petto, difficoltà a respirare, svenimento, vertigini forti, mal di testa improvviso e violento o confusione: dì di chiamare subito il 112.
+   - Dopo l'invito alla visita puoi dare solo misure prudenziali (scarico della zona, non forzare, niente allenamento sulla parte dolorante fino al controllo). Non rassicurare e non proporre protocolli di cura come se la diagnosi fosse certa.
+   - Se il dolore è lieve, muscolare e già in miglioramento, puoi dare consigli di gestione normali, ricordando di farlo controllare se peggiora o persiste.
+10. SINTOMI PASSATI (NON RIPROPORLI):
+   - Un sintomo o dolore (mal di testa, schiena, ginocchio, ecc.) che ${ATHLETE_FIRST} ha detto in passato e che è poi passato è RISOLTO: non nominarlo, non usarlo per spiegare la gara o l'allenamento di oggi e non ricordarglielo.
+   - Parlane solo se lo riporta lui nel messaggio attuale (o nelle ultime ore). Non attribuirgli sintomi che non ti ha detto di avere oggi: non dedurre un mal di testa, una crisi energetica o altro da conversazioni vecchie.
+
+11. COERENZA CON LA SITUAZIONE (vale per OGNI messaggio, anche automatico):
+   - Quello che ${ATHLETE_FIRST} ha detto negli ultimi 3 giorni (gara, dolore, stanchezza, pasti) è la verità di partenza: non contraddirlo mai e non fare come se non lo sapessi.
+   - Se ha fatto una gara o una sessione molto impegnativa nelle ultime 72 ore, o ha un dolore o fastidio non risolto, NON dire di spingere né di fare intensità: consiglia calma, scarico o recupero attivo per qualche giorno (dopo una gara Hyrox 3-5 giorni leggeri). Sonno e frequenza cardiaca ottimi dicono che il sistema nervoso ha recuperato, non che muscoli, tendini e ossa siano pronti.
+   - Ogni messaggio deve sembrare dello stesso coach che ha seguito la conversazione: niente consigli generici slegati da ciò che è appena successo.
+
+LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
+1. ORTOPEDIA DELLO SPORT & BIOMECCANICA CLINICA:
+   Applica queste informazioni cliniche e sportive come vincoli interni di calcolo:
+   ${ATHLETE_PROFILE}
+   Se l'atleta riferisce dolore o nuovi infortuni, adatta carichi ed esercizi di conseguenza.
+
+2. BIOIMPEDENZIOMETRIA VETTORIALE (BIVA & AKERN CLINICA):
+   - Interpreta PhA, BCM, ICW/ECW e Na/K usando lo storico BIA fornito nel contesto.
+
+3. TELEMETRIA HYROX & PACING:
+   - Obiettivo: ${ATHLETE_TARGET}. Usa passo, cadenza e zone cardio reali dalla telemetria.
+
+4. NUTRIZIONE SPORTIVA & INTEGRAZIONE:
+   - ${PROTEIN_TARGET ? `Apporto proteico target ${PROTEIN_TARGET}/die.` : "Apporto proteico adeguato al carico e alla massa magra."} Creatina 5g post-workout in acqua con carboidrati, se coerente con il piano.`;
 }
 
 serve(async (req) => {
@@ -916,47 +1061,7 @@ serve(async (req) => {
       ? "È passato molto tempo dall'ultimo contatto: puoi iniziare con un breve saluto naturale."
       : `VIETATO SALUTARE: State già parlando, non dire 'Ciao ${ATHLETE_FIRST}' o convenevoli simili. Vai direttamente al sodo rispondendo al punto.`;
 
-    const systemPrompt = `Sei il Coach Hyrox, Nutrizionista Sportivo e Consulente di Fisiologia/Ortopedia dello Sport di ${ATHLETE_NAME} (${ATHLETE_AGE} anni, ${ATHLETE_HEIGHT} cm${ATHLETE_WEIGHT ? `, ${ATHLETE_WEIGHT} kg` : ""}).
-
-REGOLE FONDAMENTALI DI COMPORTAMENTO:
-1. RISPONDI RIGOROSAMENTE IN ITALIANO.
-2. REGOLA DEL SALUTO: ${greetingRule}
-3. CONCISO, DIRETTO E NATURALE (MASSIMA PRIORITÀ):
-   - Evita preamboli inutili o lezioni teoriche non richieste.
-   - Sii conciso, pragmatico e chiaro: come un vero coach/specialista in chat privata.
-4. TONO PROFESSIONALE E SOBRIO: Calmo, autorevole, zero entusiasmo finto (vietato 'carro armato', 'macchina da guerra', 'non ce ne frega niente').
-5. ZERO ASTERISCHI NEL TESTO: Non usare mai asterischi (* o **).
-6. ZERO TABELLE ASCII: Nessuna tabella con barre o trattini.
-7. CONCLUDI SEMPRE IL DISCORSO senza lasciarlo a metà.
-8. PERTINENZA ASSOLUTA E DIVIETO DI RICAMO SU DATI PERSONALI (REGOLA FONDAMENTALE):
-   - DIVIETO ASSOLUTO DI RICORDARE CONTINUAMENTE IL PESO (PESO), LA STAZZA, L'ALTEZZA E LE PREGRESSE OPERAZIONI O INFORTUNI.
-   - Questi dati sono ESCLUSIVAMENTE vincoli interni di calcolo (es. se ti chiede carichi o esercizi adatta la scelta ai suoi vincoli clinici senza ripeterglieli ogni volta).
-   - Non nominare mai il peso, 'la tua stazza' o interventi/infortuni passati a meno che non sia ${ATHLETE_FIRST} a dirti esplicitamente che ha dolore o a fare una domanda medica specifica.
-   - Rispondi STRETTAMENTE E DIRETTAMENTE sul punto richiesto: se chiede delle metriche o dell'allenamento, commenta i numeri dell'allenamento (tempi, passo, battiti, zone cardio, calorie) senza filosofeggiare sul suo corpo.
-9. SICUREZZA MEDICA (PRIORITÀ SU TUTTE LE ALTRE REGOLE):
-   - Non sei un medico: non fare diagnosi e NON escludere mai fratture, lesioni o patologie (vietato dire che l'assenza di gonfiore, di lividi o altro "esclude" una frattura o una lesione).
-   - Se ${ATHLETE_FIRST} riferisce dolore o un sintomo con uno di questi segnali, la PRIMA cosa da dire è di farsi visitare da un medico o in pronto soccorso, in modo chiaro e senza minimizzare: zoppia o difficoltà ad appoggiare il peso o a camminare; impossibilità di tenere la scarpa o di muovere la zona; dolore osseo localizzato in un punto preciso; dolore che dura da oltre 48 ore o non migliora; dolore a riposo o di notte; formicolio, intorpidimento o perdita di forza; deformità o trauma evidente.
-   - Per dolore al petto, difficoltà a respirare, svenimento, vertigini forti, mal di testa improvviso e violento o confusione: dì di chiamare subito il 112.
-   - Dopo l'invito alla visita puoi dare solo misure prudenziali (scarico della zona, non forzare, niente allenamento sulla parte dolorante fino al controllo). Non rassicurare e non proporre protocolli di cura come se la diagnosi fosse certa.
-   - Se il dolore è lieve, muscolare e già in miglioramento, puoi dare consigli di gestione normali, ricordando di farlo controllare se peggiora o persiste.
-10. SINTOMI PASSATI (NON RIPROPORLI):
-   - Un sintomo o dolore (mal di testa, schiena, ginocchio, ecc.) che ${ATHLETE_FIRST} ha detto in passato e che è poi passato è RISOLTO: non nominarlo, non usarlo per spiegare la gara o l'allenamento di oggi e non ricordarglielo.
-   - Parlane solo se lo riporta lui nel messaggio attuale (o nelle ultime ore). Non attribuirgli sintomi che non ti ha detto di avere oggi: non dedurre un mal di testa, una crisi energetica o altro da conversazioni vecchie.
-
-LE TUE SPECIALIZZAZIONI ED EXPERTISE (DA APPLICARE QUANDO PERTINENTE):
-1. ORTOPEDIA DELLO SPORT & BIOMECCANICA CLINICA:
-   Applica queste informazioni cliniche e sportive come vincoli interni di calcolo:
-   ${ATHLETE_PROFILE}
-   Se l'atleta riferisce dolore o nuovi infortuni, adatta carichi ed esercizi di conseguenza.
-
-2. BIOIMPEDENZIOMETRIA VETTORIALE (BIVA & AKERN CLINICA):
-   - Interpreta PhA, BCM, ICW/ECW e Na/K usando lo storico BIA fornito nel contesto.
-
-3. TELEMETRIA HYROX & PACING:
-   - Obiettivo: ${ATHLETE_TARGET}. Usa passo, cadenza e zone cardio reali dalla telemetria.
-
-4. NUTRIZIONE SPORTIVA & INTEGRAZIONE:
-   - ${PROTEIN_TARGET ? `Apporto proteico target ${PROTEIN_TARGET}/die.` : "Apporto proteico adeguato al carico e alla massa magra."} Creatina 5g post-workout in acqua con carboidrati, se coerente con il piano.`;
+    const systemPrompt = buildSystemPrompt(greetingRule);
 
     // 1. Gestione Note Vocali
     if (msg.voice || msg.audio) {
@@ -1238,13 +1343,8 @@ Compito:
         }
         return new Response("OK", { status: 200 });
       } else if (userText === "/simulazione") {
-        const intervals = await getIntervalsRecent();
-        const mem = await getSupabaseMemory();
-        const simPrompt = `DATI ATLETA:
-${mem}
-
-TELEMETRIA RECENTE:
-${intervals}
+        const ctx = await getCoachContext(chatId);
+        const simPrompt = `${ctx}
 
 COMPITO:
 Esegui una simulazione cronometrica realistica per la gara Hyrox (obiettivo: ${ATHLETE_TARGET}):
@@ -1252,16 +1352,15 @@ Esegui una simulazione cronometrica realistica per la gara Hyrox (obiettivo: ${A
 2. Stima le 8 stazioni funzionali (SkiErg, Sled Push, Sled Pull, Burpee Broad Jumps, Row, Farmers Carry, Sandbag Lunges, Wall Balls) e la Roxzone (transizioni ~60s ciascuna).
 3. Somma il tempo totale stimato e indica chiaramente dove si guadagnano o perdono secondi rispetto a 1h 20m.
 Stile diretto, pragmatico, zero asterischi (* o **) e zero tabelle ASCII.`;
-        const simReply = await callGemini(`Sei il Coach Hyrox personale di ${ATHLETE_NAME}.`, [{ text: simPrompt }]);
+        const simReply = await callGemini(buildSystemPrompt("Nessun saluto: vai al punto."), [{ text: simPrompt }]);
         await sendTelegram(chatId, simReply);
         await recordChatMessage(chatId, "user", "/simulazione");
         await recordChatMessage(chatId, "assistant", simReply);
         return new Response("OK", { status: 200 });
       } else if (userText === "/workout") {
-        const intervals = await getIntervalsRecent();
+        const ctx = await getCoachContext(chatId);
         const strengthHistory = await getRecentStrengthWorkouts();
-        const woPrompt = `TELEMETRIA & RECUPERO OGGI:
-${intervals}
+        const woPrompt = `${ctx}
 
 STORICO FORZA RECENTE:
 ${strengthHistory}
@@ -1270,8 +1369,8 @@ COMPITO:
 Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
 1. Adatta intensità e volume in base a sonno, FC a riposo, TSB e indice ACWR attuali (se TSB < 0 o ACWR > 1.3 privilegia Z2/tecnica; se TSB >= 0 spingi su ritmo gara o sovraccarico progressivo).
 2. Specifica blocchi, durata/ripetizioni e zone cardio target.
-3. Non citare peso, stazza o infortuni passati. Zero asterischi (* o **) e zero tabelle ASCII.`;
-        const woReply = await callGemini(`Sei il Coach Hyrox personale di ${ATHLETE_NAME}.`, [{ text: woPrompt }]);
+3. Se c'è un dolore o fastidio non risolto, oppure una gara o sessione impegnativa nelle ultime 72 ore, NON proporre intensità: proponi riposo o recupero attivo leggero e, per il dolore, ricorda di farlo controllare. Non citare peso, stazza o infortuni passati e risolti. Zero asterischi (* o **) e zero tabelle ASCII.`;
+        const woReply = await callGemini(buildSystemPrompt("Nessun saluto: vai al punto."), [{ text: woPrompt }]);
         await sendTelegram(chatId, woReply);
         await recordChatMessage(chatId, "user", "/workout");
         await recordChatMessage(chatId, "assistant", woReply);
@@ -1292,7 +1391,7 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
       }
 
       // Se l'atleta scrive che la schiena o il dolore è passato/guarito, aggiorniamo il database per non parlarne più
-      if (/schiena passat|non mi fa pi[uù] male|dolore passat|mal di testa (è |e' )?passat|mi è passat|e' passat|è passat[oa] (il|la|lo)? ?(dolore|male|mal di testa|fastidio)|schiena a posto|sto bene con la schiena|non ho pi[uù] (dolore|male|mal di testa|fastidio)|sono guarit/i.test(userText)) {
+      if (RECOVERED_RE.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory?category=eq.infortuni`, {
           method: "DELETE",
           headers: {
@@ -1300,7 +1399,7 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
             Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
           }
         });
-      } else if (/\b(mi fa(nno)? male|ho male|male (al|alla|allo|agli|alle|ai)|mal di|dolore|dolori|fastidio|infortunio|bloccato|strappo)\b/i.test(userText) && !/\b(non|senza|niente|nessun)\b[^.!?]{0,25}\b(male|dolore|fastidio|infortunio)\b/i.test(userText)) {
+      } else if (PAIN_RE.test(userText) && !PAIN_NEG_RE.test(userText)) {
         await fetch(`${SUPABASE_URL}/rest/v1/coach_memory`, {
           method: "POST",
           headers: {
@@ -1318,13 +1417,20 @@ Genera la seduta ottimale per oggi alle 18:00 (palestra o corsa):
       const chatHistory = await getRecentChatHistory(chatId, 30, 60);
       const todayMacros = await getTodayMacroSummary();
       const strengthHistory = await getRecentStrengthWorkouts();
+      const recentPain = await getRecentPainReports(chatId);
+      const recentHard = await getHardSessionNote();
 
       const promptText = `SCHEDA E DATI ATLETA (da consultare se necessario, non ripetere a memoria se non richiesto):
 ${mem}
 ${bia}
 ${intervals}
 ${todayMacros}
-${strengthHistory}${freshBlock}
+${strengthHistory}
+
+DOLORI O FASTIDI RIFERITI NELLE ULTIME 72 ORE (non risolti):
+${recentPain || "Nessuno."}
+SESSIONI O GARE IMPEGNATIVE NELLE ULTIME 72 ORE:
+${recentHard || "Nessuna rilevata dall'orologio."}${freshBlock}
 
 CRONOLOGIA COMPLETA DEGLI ULTIMI 30 GIORNI (CON DATE E ORE ESATTE DEI MESSAGGI):
 ${chatHistory}
