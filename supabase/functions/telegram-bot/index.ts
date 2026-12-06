@@ -69,6 +69,12 @@ const RECOVERED_RE = /schiena passat|non mi fa pi[u\u00f9] male|dolore passat|ma
 const GEMINI_PREFERRED = (Deno.env.get("GEMINI_MODELS") || "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.8-flash")
   .split(",").map((x) => x.trim()).filter(Boolean);
 
+// Limiti di tempo per le chiamate a Gemini (sovrascrivibili con i secret GEMINI_TIMEOUT_MS e GEMINI_DEADLINE_MS):
+// - GEMINI_TIMEOUT_MS: attesa massima per UNA chiamata (x1.6 con ragionamento, x1.8 con foto/audio/PDF)
+// - GEMINI_DEADLINE_MS: tempo totale massimo per una risposta, provando più modelli
+const GEMINI_TIMEOUT_MS = Number(Deno.env.get("GEMINI_TIMEOUT_MS") || "25000");
+const GEMINI_DEADLINE_MS = Number(Deno.env.get("GEMINI_DEADLINE_MS") || "110000");
+
 let modelCache: { at: number; names: string[] } | null = null;
 
 async function getAvailableModels(): Promise<string[]> {
@@ -78,7 +84,7 @@ async function getAvailableModels(): Promise<string[]> {
     let pageToken = "";
     for (let i = 0; i < 5; i++) {
       const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100${pageToken ? `&pageToken=${pageToken}` : ""}`;
-      const res = await fetch(url, { headers: { "x-goog-api-key": GEMINI_API_KEY } });
+      const res = await fetch(url, { headers: { "x-goog-api-key": GEMINI_API_KEY }, signal: AbortSignal.timeout(10000) });
       if (!res.ok) { console.error("ListModels returned", res.status); break; }
       const data = await res.json();
       for (const m of data.models || []) {
@@ -597,10 +603,18 @@ async function getTodayMacroSummary(): Promise<string> {
 // thinking: budget di ragionamento in token (0 = risposta veloce senza ragionare).
 // Se un modello rifiuta la configurazione (HTTP 400) si riprova senza thinkingConfig, poi si passa al modello successivo.
 async function callGemini(systemPrompt: string, parts: any[], thinking = 0): Promise<string> {
+  const startedAt = Date.now();
   const models = await resolveModels();
   const attempts: (number | null)[] = [thinking > 0 ? thinking : 0, null];
+  const hasMedia = parts.some((p: any) => p && p.inlineData);
+  const perCallMs = Math.round(GEMINI_TIMEOUT_MS * (hasMedia ? 1.8 : thinking > 0 ? 1.6 : 1));
   for (const m of models) {
     for (const budget of attempts) {
+      const remaining = GEMINI_DEADLINE_MS - (Date.now() - startedAt);
+      if (remaining < Math.min(2000, GEMINI_DEADLINE_MS / 4)) {
+        console.error("Gemini deadline reached, giving up");
+        return "C'è stato un rallentamento momentaneo, riprova tra 3 secondi!";
+      }
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
         const generationConfig: any = {
@@ -615,7 +629,8 @@ async function callGemini(systemPrompt: string, parts: any[], thinking = 0): Pro
             systemInstruction: { parts: [{ text: systemPrompt }] },
             contents: [{ parts: parts }],
             generationConfig
-          })
+          }),
+          signal: AbortSignal.timeout(Math.min(perCallMs, remaining))
         });
         if (res.ok) {
           const data = await res.json();
@@ -632,8 +647,9 @@ async function callGemini(systemPrompt: string, parts: any[], thinking = 0): Pro
         console.error(`Gemini model ${m} (thinking=${budget}) returned`, res.status, errText);
         if (res.status !== 400) break; // errore non di configurazione: prossimo modello
       } catch (e) {
-        console.error(`Gemini model ${m} failed`, e);
-        break;
+        const timedOut = e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError");
+        console.error(timedOut ? `Gemini model ${m} timed out after ${perCallMs}ms` : `Gemini model ${m} failed`, timedOut ? "" : e);
+        break; // timeout o errore di rete: prossimo modello
       }
     }
   }
